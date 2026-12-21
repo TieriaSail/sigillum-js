@@ -2,31 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, v2-dev]
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, v2-dev]
+
+permissions:
+  contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node-version: [20, 22]
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v6
-        with:
-          node-version: ${{ matrix.node-version }}
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build
-        run: npm run build
-
-      - name: Run tests
-        run: npm test
+  verify:
+    uses: ./.github/workflows/release-validation.yml

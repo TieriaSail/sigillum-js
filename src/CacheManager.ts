@@ -14,10 +14,15 @@
 
 import type { EventWithTime, TagInfo, SessionMetadata } from './types';
 
-const DB_NAME = 'session-replay-cache';
+import { evictInactive } from './cacheOwnership';
+
+// Previous Web clients recover every row in their database without checking
+// ownership. Keep new writes out of that namespace, including anonymous rows.
+const DB_NAME = 'sigillum-js-replay-cache';
+const PREVIOUS_DB = 'session-replay-cache';
 const DB_VERSION = 2;
 const STORE_NAME = 'recordings';
-const DEFAULT_MAX_AGE = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const DEFAULT_MAX_AGE = 7 * 24 * 60 * 60 * 1000; // 7 days
 const STORAGE_USAGE_THRESHOLD = 0.8; // 80%
 
 /** 增量缓存 chunk 条目 */
@@ -44,6 +49,7 @@ export interface CachedChunk {
 
 /** 旧版全量缓存格式（v1.3.x 兼容） */
 interface LegacyCachedRecording {
+  metadata?: CachedChunk['metadata'];
   id: string;
   events: EventWithTime[];
   tags: TagInfo[];
@@ -62,19 +68,96 @@ interface LegacyCachedRecording {
  */
 export class CacheManager {
   private db: IDBDatabase | null = null;
-  private dbReady: Promise<boolean>;
+  private previous: IDBDatabase | null = null;
+  private readonly previousRows = new WeakSet<object>();
+  protected readonly dbReady: Promise<boolean>;
   private maxItems: number;
   private maxAge: number;
 
   constructor(maxItems: number = 10, maxAge: number = DEFAULT_MAX_AGE) {
     this.maxItems = maxItems;
     this.maxAge = maxAge;
-    this.dbReady = this.initDB();
-
-    this.dbReady.then((ready) => {
+    // Recovery must not observe a partially migrated store.
+    this.dbReady = this.initDB().then(async ready => {
       if (ready) {
-        this.migrateLegacyData().then(() => this.cleanup());
+        await this.attachPrevious();
+        try { await this.migrateLegacyData(); } catch { /* leave unreadable legacy rows intact */ }
       }
+      return ready;
+    });
+    this.dbReady.then(ready => {
+      if (ready) void this.cleanup();
+    });
+  }
+
+  protected disconnect(): void {
+    const connections = [this.db, this.previous];
+    this.db = this.previous = null;
+    for (const db of connections) {
+      try { db?.close(); } catch { /* unavailable host */ }
+    }
+  }
+
+  protected get connected(): boolean {
+    return !!this.db;
+  }
+
+  // An externally supplied ID can refer to an older recording. A read
+  // failure must not be interpreted as permission to replace it.
+  protected async unusedSession(id: string): Promise<boolean> {
+    if (!await this.dbReady || !this.db) return false;
+    if (this.previous) {
+      const rows = await this.readRows(this.previous);
+      if (!rows || rows.some(row => row.id === id || row.sessionId === id)) return false;
+    }
+    try {
+      const tx = this.db.transaction([STORE_NAME], 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const legacy = store.count(id);
+      const chunks = store.index('sessionId').count(id);
+      return await new Promise<boolean>(resolve => {
+        tx.onabort = tx.onerror = () => resolve(false);
+        tx.oncomplete = () => resolve(legacy.result === 0 && chunks.result === 0);
+      });
+    } catch {
+      return false;
+    }
+  }
+
+
+  // Attach only an existing store. Do not create, upgrade or copy a previous
+  // database: old tabs can still be using it. New installations need no second
+  // connection. A failed lookup never redirects new writes to the old store.
+  private async attachPrevious(): Promise<void> {
+    try {
+      if (typeof indexedDB.databases === 'function') {
+        const databases = await indexedDB.databases();
+        if (!databases.some(item => item.name === PREVIOUS_DB)) return;
+      }
+    } catch { /* Some hosts restrict enumeration but allow open(). */ }
+    if (!this.db) return;
+    await new Promise<void>(resolve => {
+      try {
+        const request = indexedDB.open(PREVIOUS_DB);
+        let blocked = false;
+        request.onupgradeneeded = () => request.transaction?.abort();
+        request.onblocked = () => { blocked = true; resolve(); };
+        request.onerror = event => {
+          event.preventDefault();
+          event.stopPropagation();
+          resolve();
+        };
+        request.onsuccess = () => {
+          const db = request.result;
+          if (blocked || !this.db || db.version > DB_VERSION || !db.objectStoreNames.contains(STORE_NAME)) {
+            db.close();
+          } else {
+            this.previous = db;
+            db.onversionchange = () => this.disconnect();
+          }
+          resolve();
+        };
+      } catch { resolve(); }
     });
   }
 
@@ -88,12 +171,22 @@ export class CacheManager {
       try {
         const request = indexedDB.open(DB_NAME, DB_VERSION);
 
+        let blocked = false;
+        request.onblocked = () => {
+          blocked = true;
+          resolve(false);
+        };
         request.onerror = () => {
           resolve(false);
         };
 
         request.onsuccess = () => {
+          if (blocked) {
+            request.result.close();
+            return;
+          }
           this.db = request.result;
+          this.db.onversionchange = () => this.disconnect();
           resolve(true);
         };
 
@@ -121,39 +214,44 @@ export class CacheManager {
    */
   private async migrateLegacyData(): Promise<void> {
     if (!this.db) return;
+    const rows = await this.readRows(this.db);
+    if (!rows) return;
+    // A legacy ID can itself be the destination key of another legacy ID.
+    const ids = rows.filter(row => !row.sessionId && typeof row.id === 'string')
+      .map(row => row.id as string).sort((a, b) => b.length - a.length);
+    for (const id of ids) await this.moveLegacy(id);
+  }
 
-    try {
-      const all = await this.getAllInternal();
-      for (const item of all) {
-        if (!('sessionId' in item) || !(item as any).sessionId) {
-          const legacy = item as unknown as LegacyCachedRecording;
-          const migrated: CachedChunk = {
-            id: `${legacy.id}:0`,
-            sessionId: legacy.id,
-            cacheChunkIndex: 0,
-            events: legacy.events,
-            tags: legacy.tags,
-            startTime: legacy.startTime,
-            url: legacy.url,
-            userAgent: legacy.userAgent,
-            screenResolution: legacy.screenResolution,
-            viewport: legacy.viewport,
-            updatedAt: legacy.updatedAt,
-            lastChunkEventIndex: legacy.lastChunkEventIndex,
-            chunkIndex: legacy.chunkIndex,
-          };
-
+  private moveLegacy(id: string): Promise<void> {
+    if (!this.db) return Promise.resolve();
+    return new Promise(resolve => {
+      try {
+        const tx = this.db!.transaction([STORE_NAME], 'readwrite');
+        tx.oncomplete = tx.onabort = () => resolve();
+        const store = tx.objectStore(STORE_NAME);
+        const source = store.get(id);
+        const chunks = store.index('sessionId').count(id);
+        chunks.onsuccess = () => {
+          // Re-read under the write transaction in case another tab migrated
+          // or deleted the row. Never merge old data into an existing stream.
+          if (!source.result || source.result.sessionId || chunks.result) return;
+          const legacy = source.result as LegacyCachedRecording;
           try {
-            await this.putInternal(migrated);
-            await this.deleteInternal(legacy.id);
-          } catch {
-            // 单行迁移失败，保留旧数据，继续处理下一行
-          }
-        }
-      }
-    } catch {
-      // getAllInternal 失败，跳过整个迁移
-    }
+            const chunk: CachedChunk = {
+              id: id + ':0', sessionId: id, cacheChunkIndex: 0,
+              events: legacy.events || [], tags: legacy.tags || [],
+              startTime: legacy.startTime, updatedAt: legacy.updatedAt,
+              url: legacy.url, userAgent: legacy.userAgent,
+              screenResolution: legacy.screenResolution, viewport: legacy.viewport,
+              metadata: legacy.metadata, chunkIndex: legacy.chunkIndex,
+              lastChunkEventIndex: legacy.lastChunkEventIndex,
+            };
+            store.add(chunk);
+            store.delete(id);
+          } catch { tx.abort(); }
+        };
+      } catch { resolve(); }
+    });
   }
 
   /**
@@ -197,7 +295,7 @@ export class CacheManager {
       }
 
       if (toDelete.length > 0) {
-        await this.deleteBatch(toDelete);
+        await evictInactive(all, toDelete, keys => this.deleteRows(all, keys));
       }
 
       await this.cleanupByStorageQuota();
@@ -227,6 +325,9 @@ export class CacheManager {
         if (item.updatedAt > existing) sessionUpdatedAt.set(sid, item.updatedAt);
       }
 
+      // An empty ownership or delivery checkpoint must not turn a single
+      // recording chunk into a multi-chunk eviction candidate.
+      if (sessionUpdatedAt.size === 1 && all.filter(row => row.events?.length).length <= 1) return;
       const sorted = [...sessionUpdatedAt.entries()].sort((a, b) => a[1] - b[1]);
       const sessionsToDelete = new Set(sorted.slice(0, Math.max(1, Math.ceil(sorted.length / 2))).map(s => s[0]));
 
@@ -234,33 +335,41 @@ export class CacheManager {
         .filter(item => sessionsToDelete.has(item.sessionId || item.id))
         .map(item => item.id);
       if (toDelete.length > 0) {
-        await this.deleteBatch(toDelete);
+        await evictInactive(all, toDelete, keys => this.deleteRows(all, keys));
       }
     } catch {
       // 静默处理
     }
   }
 
-  private getAllInternal(): Promise<any[]> {
-    if (!this.db) return Promise.resolve([]);
-
-    return new Promise((resolve) => {
+  private readRows(db: IDBDatabase): Promise<CachedChunk[] | null> {
+    return new Promise(resolve => {
       try {
-        const transaction = this.db!.transaction([STORE_NAME], 'readonly');
-        const store = transaction.objectStore(STORE_NAME);
-        const request = store.getAll();
-
-        request.onsuccess = () => {
-          resolve(request.result || []);
-        };
-
-        request.onerror = () => {
-          resolve([]);
-        };
-      } catch {
-        resolve([]);
-      }
+        const tx = db.transaction([STORE_NAME], 'readonly');
+        tx.onabort = () => resolve(null);
+        const request = tx.objectStore(STORE_NAME).getAll();
+        // Request success can still be followed by a transaction abort.
+        tx.oncomplete = () => resolve(request.result);
+        request.onerror = () => resolve(null);
+      } catch { resolve(null); }
     });
+  }
+
+  private async getAllInternal(): Promise<CachedChunk[]> {
+    if (!this.db) return [];
+    const [current, previous] = await Promise.all([
+      this.readRows(this.db),
+      this.previous ? this.readRows(this.previous) : [],
+    ]);
+    // A partial result can hide a second owner for the same session.
+    if (!current || !previous || !this.db) return [];
+    for (const row of previous) this.previousRows.add(row);
+    return current.concat(previous);
+  }
+
+  private ambiguous(rows: CachedChunk[]): boolean {
+    return rows.some(row => this.previousRows.has(row)) &&
+      rows.some(row => !this.previousRows.has(row));
   }
 
   private putInternal(data: CachedChunk): Promise<void> {
@@ -270,43 +379,81 @@ export class CacheManager {
       try {
         const transaction = this.db!.transaction([STORE_NAME], 'readwrite');
         const store = transaction.objectStore(STORE_NAME);
-        store.put(data);
+        const existing = store.get(data.id);
+        existing.onsuccess = () => {
+          try {
+            if (existing.result && existing.result.sessionId !== data.sessionId) {
+              transaction.abort();
+              return;
+            }
+            store.put(data);
+          } catch { transaction.abort(); }
+        };
         transaction.oncomplete = () => resolve();
         transaction.onerror = () => reject(new Error('IndexedDB put failed'));
+        transaction.onabort = () => reject(new Error('IndexedDB put aborted'));
       } catch (e) {
         reject(e);
       }
     });
   }
 
-  private deleteInternal(id: string): Promise<void> {
-    if (!this.db) return Promise.resolve();
-
-    return new Promise<void>((resolve) => {
-      try {
-        const transaction = this.db!.transaction([STORE_NAME], 'readwrite');
-        const store = transaction.objectStore(STORE_NAME);
-        store.delete(id);
-        transaction.oncomplete = () => resolve();
-        transaction.onerror = () => resolve();
-      } catch {
-        resolve();
+  // Only the rows that were actually uploaded can be acknowledged. An old
+  // tab does not participate in our locks and can append or replace chunks
+  // during the callback. Compare and delete in one read/write transaction.
+  protected async deleteRecording(id: string, snapshot?: CachedChunk[]): Promise<'changed' | void> {
+    if (!snapshot?.length || !this.previousRows.has(snapshot[0])) {
+      const rows = await this.getSessionChunks(id);
+      if (!rows.some(row => this.previousRows.has(row))) {
+        await this.deleteRows(rows, rows.map(row => row.id));
       }
+      return;
+    }
+    const db = this.previous;
+    if (!db) return;
+    return new Promise<'changed' | void>(resolve => {
+      try {
+        const tx = db.transaction([STORE_NAME], 'readwrite');
+        let changed = false;
+        tx.onabort = () => resolve();
+        tx.oncomplete = () => resolve(changed ? 'changed' : undefined);
+        const store = tx.objectStore(STORE_NAME);
+        const request = store.getAll();
+        request.onsuccess = () => {
+          try {
+            const current = request.result.filter(row => (row.sessionId || row.id) === id);
+            if (!current.length) return;
+            changed = true;
+            if (current.length !== snapshot.length) return;
+            for (let i = 0; i < current.length; i++) {
+              if (JSON.stringify(current[i]) !== JSON.stringify(snapshot[i])) return;
+            }
+            changed = false;
+            for (const row of current) store.delete(row.id);
+          } catch { tx.abort(); }
+        };
+      } catch { resolve(); }
     });
   }
 
-  private deleteBatch(ids: string[]): Promise<void> {
-    if (!this.db || ids.length === 0) return Promise.resolve();
+  private async deleteRows(rows: CachedChunk[], ids: string[]): Promise<void> {
+    const keys = new Set(ids);
+    const selected = rows.filter(row => keys.has(row.id));
+    if (!this.db || !selected.length || this.ambiguous(selected)) return;
+    const db = this.previousRows.has(selected[0]) ? this.previous : this.db;
+    if (!db) return;
 
     return new Promise<void>((resolve) => {
       try {
-        const transaction = this.db!.transaction([STORE_NAME], 'readwrite');
+        const transaction = db.transaction([STORE_NAME], 'readwrite');
         const store = transaction.objectStore(STORE_NAME);
-        for (const id of ids) {
-          store.delete(id);
+        transaction.oncomplete = transaction.onabort = () => resolve();
+        try {
+          for (const row of selected) store.delete(row.id);
+        } catch {
+          // A synchronous failure does not automatically roll back prior deletes.
+          transaction.abort();
         }
-        transaction.oncomplete = () => resolve();
-        transaction.onerror = () => resolve();
       } catch {
         resolve();
       }
@@ -360,10 +507,12 @@ export class CacheManager {
     if (!ready || !this.db) return [];
 
     const all = await this.getAllInternal() as CachedChunk[];
-    return all.filter(item =>
+    const rows = all.filter(item =>
       (item.sessionId === sessionId) ||
       (!item.sessionId && item.id === sessionId)
     );
+    // An old tab may reuse an ID after the new recorder started.
+    return this.ambiguous(rows) ? [] : rows;
   }
 
   /**
@@ -372,7 +521,7 @@ export class CacheManager {
   async deleteChunk(id: string): Promise<void> {
     const ready = await this.dbReady;
     if (!ready || !this.db) return;
-    await this.deleteInternal(id);
+    await this.deleteRows(await this.getAllInternal(), [id]);
   }
 
   /**
@@ -384,9 +533,7 @@ export class CacheManager {
 
     const chunks = await this.getSessionChunks(sessionId);
     const ids = chunks.map(c => c.id);
-    // 也尝试删除旧格式 key
-    ids.push(sessionId);
-    await this.deleteBatch(ids);
+    await this.deleteRows(chunks, ids);
   }
 
   /**
@@ -412,7 +559,7 @@ export class CacheManager {
     }
 
     if (expired.length > 0) {
-      this.deleteBatch(expired);
+      await evictInactive(all, expired, keys => this.deleteRows(all, keys));
     }
 
     return valid;
@@ -432,13 +579,21 @@ export class CacheManager {
     const ready = await this.dbReady;
     if (!ready || !this.db) return;
 
+    await Promise.all([this.db, this.previous].map(db => {
+      if (!db) return;
+      return this.clearStore(db);
+    }));
+  }
+
+  private clearStore(db: IDBDatabase): Promise<void> {
     return new Promise<void>((resolve) => {
       try {
-        const transaction = this.db!.transaction([STORE_NAME], 'readwrite');
+        const transaction = db.transaction([STORE_NAME], 'readwrite');
         const store = transaction.objectStore(STORE_NAME);
         store.clear();
         transaction.oncomplete = () => resolve();
         transaction.onerror = () => resolve();
+        transaction.onabort = () => resolve();
       } catch {
         resolve();
       }

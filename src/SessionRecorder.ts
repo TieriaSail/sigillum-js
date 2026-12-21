@@ -19,6 +19,8 @@
  */
 
 import { record } from 'rrweb';
+import { observeHistory } from './observeHistory';
+import { copyChunk } from './copyChunk';
 import type {
   SessionRecorderOptions,
   RecordingStatus,
@@ -34,7 +36,11 @@ import type {
   SigillumRecording,
 } from './types';
 import { SIGILLUM_SCHEMA_VERSION, SDK_VERSION } from './types';
-import { CacheManager } from './CacheManager';
+import { CacheManager, type CachedChunk, DEFAULT_MAX_AGE } from './CacheManager';
+import {
+  activeRecorders, claimCache, inUse, unconfirmedDeletes, type CacheLease,
+  createRecoveryGuard, recoveryDecision, markDiscard, forgetDiscard, type RecoveryGuard,
+} from './cacheOwnership';
 import { checkCompatibility, isBrowser } from './compatibility';
 
 /**
@@ -129,6 +135,126 @@ const POINTER_TYPE = {
   Touch: 2,
 } as const;
 
+// The public cache API tolerates missing storage. A recorder needs proof
+// that a write was possible before discarding any in-memory events.
+class RecordingCache extends CacheManager {
+  claim(id: string): CacheLease {
+    const lease = claimCache(id);
+    return {
+      ready: Promise.resolve(lease.ready).then(async granted => {
+        if (!granted || !await this.unusedSession(id)) return false;
+        unconfirmedDeletes().delete(id);
+        return true;
+      }),
+      release: lease.release,
+    };
+  }
+
+  // Only use this under the session lease. The public best-effort delete
+  // resolves even on an aborted read or write, so verify it independently.
+  async discard(id: string, guard?: RecoveryGuard, unbound = false, snapshot?: CachedChunk[]): Promise<void> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      // A different generation must neither be deleted nor marked as delivered.
+      if (await this.deleteRecording(id, snapshot) === 'changed') return;
+      if (await this.unusedSession(id)) {
+        if (unconfirmedDeletes().delete(id) && guard) forgetDiscard(guard);
+        return;
+      }
+    }
+    unconfirmedDeletes().add(id);
+    if (guard?.sessionId === id) markDiscard(guard, unbound);
+    throw new Error('Could not confirm recording cache cleanup');
+  }
+
+  dispose(writing: Promise<void> | null, switching: Set<Promise<void>>): void {
+    const close = () => this.disconnect();
+    void Promise.all([this.dbReady, writing, ...switching]).then(close, close);
+  }
+
+  override async saveChunk(data: Parameters<CacheManager['saveChunk']>[0]): Promise<void> {
+    if (!await this.dbReady || !this.connected) throw new Error('Recording cache unavailable');
+    await super.saveChunk(data);
+    const id = data.sessionId;
+    const user = data.metadata?.user?.userId;
+    if (!user || !unconfirmedDeletes().has(id)) return;
+
+    // Read back the exact write before allowing recovery of a previously
+    // unbound prefix. A failed transaction must not lift the block.
+    const rows = await this.getSessionChunks(id);
+    const guard = (data as { recoveryGuard?: RecoveryGuard }).recoveryGuard;
+    const confirmed = rows.some(row => {
+      const saved = (row as { recoveryGuard?: RecoveryGuard }).recoveryGuard;
+      return row.cacheChunkIndex === data.cacheChunkIndex && row.metadata?.user?.userId === user &&
+        saved?.token === guard?.token && saved?.sessionId === guard?.sessionId;
+    });
+    if (!confirmed) return;
+    unconfirmedDeletes().delete(id);
+    if (guard) forgetDiscard(guard);
+  }
+}
+
+function discardRecording(
+  cache: CacheManager, id: string, guard?: RecoveryGuard, unbound = false, snapshot?: CachedChunk[],
+): Promise<void> {
+  return cache instanceof RecordingCache ? cache.discard(id, guard, unbound, snapshot) : cache.deleteSession(id);
+}
+
+// A cached identity can first appear after the initial snapshot. Check all
+// available rows, including identity events, before exposing any data to hooks.
+function belongsTo(
+  rows: { metadata?: SessionMetadata; events: EventWithTime[] }[],
+  userId: string | undefined,
+): boolean {
+  let identified = false;
+  for (const row of rows) {
+    if (row.metadata?.user) {
+      if (!userId || row.metadata.user.userId !== userId) return false;
+      identified = true;
+    }
+    for (const event of row.events) {
+      if (event.type !== 5) continue;
+      const data = event.data as { tag?: string; payload?: { userId?: string } };
+      if (data?.tag !== 'sigillum-identify') continue;
+      if (!userId || data.payload?.userId !== userId) return false;
+      identified = true;
+    }
+  }
+  return identified || userId === undefined;
+}
+
+
+interface SealedChunk {
+  identityVersion: number;
+  chunk: RecordingChunk;
+  end: number;
+}
+
+// A failed synchronous transform must never be acknowledged as a successful
+// upload of an empty object, including on pagehide and crash recovery.
+function prepared<T extends object>(value: T): T {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('beforeUpload must return an object');
+  }
+  if (typeof (value as { then?: unknown }).then === 'function') {
+    void Promise.resolve(value).catch(() => {});
+    throw new TypeError('beforeUpload must be synchronous');
+  }
+  return value;
+}
+
+class UploadState {
+  guard?: RecoveryGuard;
+  lease?: CacheLease;
+  closing = false;
+  active: Promise<boolean> | null = null;
+  pending: SealedChunk | null = null;
+  index = 0;
+  confirmed = 0;
+  cached = 0;
+  cachedUser?: string;
+  cancelled = false;
+}
+
 /**
  * SessionRecorder 类
  */
@@ -156,13 +282,19 @@ export class SessionRecorder {
   // ========== 元数据 ==========
   private metadata: SessionMetadata | null = null;
   private pendingIdentity: UserIdentity | null = null;
+  private identityVersion = 0;
+  private deferredRecovery = false;
+  private readonly switchingWrites = new Set<Promise<void>>();
+
+  private get currentUser(): string | undefined {
+    return this.pendingIdentity?.userId ?? this.metadata?.user?.userId;
+  }
 
   // ========== 路由追踪 ==========
   private routeChanges: RouteChange[] = [];
   private currentUrl: string = '';
   private popstateHandler: (() => void) | null = null;
-  private originalPushState: typeof history.pushState | null = null;
-  private originalReplaceState: typeof history.replaceState | null = null;
+  private routeUnsubscribers: Array<() => void> = [];
 
   // ========== 行为统计 ==========
   private clickCount: number = 0;
@@ -173,15 +305,19 @@ export class SessionRecorder {
 
   // ========== 分段上传 ==========
   private chunkTimer: number | null = null;
-  private uploadingChunk: boolean = false;
-  private chunkIndex: number = 0;
-  // 下列 *Index 均为「累积绝对下标」（相对会话第一个事件），不受内存裁剪影响。
+  private chunkRetry: ReturnType<typeof setTimeout> | null = null;
+  private uploads = new UploadState();
+  private emitter: object | null = null;
+  private setupControls: Array<() => void> | null = null;
+  private reportingConflict = false;
+  private cacheWrite: Promise<void> | null = null;
+  private cacheQueued = false;
+  // 上传和缓存均以会话开始时的绝对下标计数，不受内存裁剪影响。
   // 内存中的 this.events 是一个从 eventBaseOffset 开始的滑动窗口：
   //   RAM 下标 = 绝对下标 - eventBaseOffset
-  private lastChunkEventIndex: number = 0;
   private lastCachedEventIndex: number = 0;
   /** 已确认写入 IndexedDB 的绝对事件数（saveChunk 成功后推进，用于安全裁剪） */
-  private lastCachedConfirmedIndex: number = 0;
+  private get lastCachedConfirmedIndex(): number { return this.uploads.cached; }
   /** 已从内存 events 头部裁剪掉的事件数（累积绝对偏移） */
   private eventBaseOffset: number = 0;
   private cacheChunkWriteIndex: number = 0;
@@ -233,7 +369,7 @@ export class SessionRecorder {
 
     // 初始化缓存管理器
     if (this.options.cache?.enabled !== false) {
-      this.cacheManager = new CacheManager(this.options.cache?.maxItems, this.options.cache?.maxAge);
+      this.cacheManager = new RecordingCache(this.options.cache?.maxItems, this.options.cache?.maxAge);
       this.recoverCachedRecordings().catch(() => {});
     }
   }
@@ -250,9 +386,16 @@ export class SessionRecorder {
   /**
    * 更新录制状态并触发回调
    */
-  private setStatus(newStatus: RecordingStatus): void {
+  private setStatus(newStatus: RecordingStatus, beforeNotify?: () => boolean): void {
     const prevStatus = this.status;
     this.status = newStatus;
+    if ((newStatus === 'recording' || newStatus === 'paused') && this.cacheManager) {
+      this.uploads.lease ??= claimCache(this.sessionId);
+    }
+    if (newStatus === 'idle' || newStatus === 'stopped') {
+      this.releaseCache();
+    }
+    if (beforeNotify && !beforeNotify()) return;
     if (prevStatus !== newStatus) {
       try {
         this.options.onStatusChange?.(newStatus, prevStatus);
@@ -330,28 +473,15 @@ export class SessionRecorder {
   private startRouteTracking(): void {
     this.currentUrl = window.location.href;
 
-    // 监听 popstate（浏览器前进/后退）
-    this.popstateHandler = () => {
-      this.onRouteChange(window.location.href);
+    const observe = () => {
+      try { this.onRouteChange(window.location.href); } catch { /* isolate diagnostics */ }
     };
-    window.addEventListener('popstate', this.popstateHandler);
-
-    // 劫持 pushState / replaceState（SPA 路由跳转）
-    this.originalPushState = history.pushState.bind(history);
-    this.originalReplaceState = history.replaceState.bind(history);
-
-    const self = this;
-
-    history.pushState = function (...args: Parameters<typeof history.pushState>) {
-      self.originalPushState!(...args);
-      // pushState 不触发 popstate，需要手动检测
-      self.onRouteChange(window.location.href);
-    };
-
-    history.replaceState = function (...args: Parameters<typeof history.replaceState>) {
-      self.originalReplaceState!(...args);
-      self.onRouteChange(window.location.href);
-    };
+    this.popstateHandler = observe;
+    window.addEventListener('popstate', observe);
+    this.routeUnsubscribers = [
+      observeHistory('pushState', observe),
+      observeHistory('replaceState', observe),
+    ];
   }
 
   /**
@@ -388,15 +518,8 @@ export class SessionRecorder {
       this.popstateHandler = null;
     }
 
-    // 恢复原始方法
-    if (this.originalPushState) {
-      history.pushState = this.originalPushState;
-      this.originalPushState = null;
-    }
-    if (this.originalReplaceState) {
-      history.replaceState = this.originalReplaceState;
-      this.originalReplaceState = null;
-    }
+    for (const unsubscribe of this.routeUnsubscribers) unsubscribe();
+    this.routeUnsubscribers = [];
   }
 
   // ==================== 行为统计 ====================
@@ -476,11 +599,17 @@ export class SessionRecorder {
 
     const interval = config.interval ?? 60000;
 
+    const emitter = this.emitter;
     this.chunkTimer = setInterval(() => {
+      if (emitter !== this.emitter || this.uploads.active) return;
       this.uploadChunk(false).then(success => {
-        if (!success && this.status === 'recording') {
-          setTimeout(() => {
-            if (this.status === 'recording') {
+        if (emitter !== this.emitter || this.status !== 'recording') return;
+        if (success) {
+          this.clearChunkRetry();
+        } else if (this.chunkRetry === null) {
+          this.chunkRetry = setTimeout(() => {
+            this.chunkRetry = null;
+            if (emitter === this.emitter && this.status === 'recording') {
               this.uploadChunk(false).catch(err => this.log('Chunk retry error:', err));
             }
           }, 5000);
@@ -491,85 +620,92 @@ export class SessionRecorder {
     this.log('Chunked upload enabled, interval:', interval);
   }
 
-  /**
-   * 上传一个分段（含重试 + 失败回滚）
-   */
+  // A stop can finish after the next start. Capture the old session before
+  // awaiting its outstanding upload or notifying the host of a status change.
   private async uploadChunk(isFinal: boolean): Promise<boolean> {
     if (!this.uploadFn) return false;
-    if (this.uploadingChunk) {
-      this.log('Upload already in progress, skipping');
-      return false;
-    }
-    this.uploadingChunk = true;
+    const state = this.uploads;
+    if (state.active && !isFinal) return false;
+    const sessionId = this.sessionId;
+    const startTime = this.startTime;
+    const endTime = Date.now();
+    const tags = [...this.tags];
+    const summary = this.buildSummary();
+    const metadata = this.metadata || undefined;
+    const end = this.eventBaseOffset + this.events.length;
+    const identityVersion = this.identityVersion;
+    const from = state.confirmed;
+    const range = this.events.slice(from - this.eventBaseOffset);
 
-    try {
-      return await this._doUploadChunk(isFinal);
-    } finally {
-      this.uploadingChunk = false;
-    }
-  }
-
-  private async _doUploadChunk(isFinal: boolean): Promise<boolean> {
-    // snapshotEventCount 记录本次上传覆盖到的「绝对事件数」
-    const snapshotEventCount = this.eventBaseOffset + this.events.length;
-    const newEvents = this.events.slice(this.lastChunkEventIndex - this.eventBaseOffset);
-    if (newEvents.length === 0 && !isFinal) return true;
-
-    const chunk: RecordingChunk = {
-      sessionId: this.sessionId,
-      chunkIndex: this.chunkIndex,
-      isFinal,
-      events: newEvents,
-      startTime: this.chunkIndex === 0 ? this.startTime : (newEvents[0]?.timestamp || Date.now()),
-      endTime: Date.now(),
-      tags: [...this.tags],
-      summary: this.buildSummary(),
-      metadata: this.chunkIndex === 0 ? (this.metadata || undefined) : undefined,
-    };
-
-    let processedChunk = chunk;
-    if (this.options.beforeUpload) {
+    if (state.active) await state.active;
+    const work = Promise.resolve().then(async () => {
+      if (this.disabled || state.cancelled || identityVersion !== this.identityVersion) return false;
+      if (state.pending) {
+        const pending = state.pending;
+        if (!await this.sendSealed(state, pending)) return false;
+        if (pending.chunk.isFinal) return true;
+      }
+      if (identityVersion !== this.identityVersion) return false;
+      // A previous attempt may have acknowledged part of the captured range.
+      const events = state.confirmed === from ? range : range.slice(state.confirmed - from);
+      if (!events.length && !isFinal) return true;
+      const chunk: RecordingChunk = {
+        sessionId, chunkIndex: state.index, isFinal, events,
+        startTime: state.index === 0 ? startTime : (events[0]?.timestamp ?? endTime),
+        endTime, tags, summary,
+        metadata: state.index === 0 ? metadata : undefined,
+      };
       try {
-        processedChunk = this.options.beforeUpload(chunk);
+        const sealed = this.options.beforeUpload
+          ? copyChunk(prepared(this.options.beforeUpload(copyChunk(chunk))))
+          : copyChunk(chunk);
+        state.pending = { chunk: sealed, end, identityVersion };
       } catch (error) {
-        this.log('Error in beforeUpload:', error);
         this.emitError(error);
         return false;
       }
+      return this.sendSealed(state, state.pending);
+    });
+    state.active = work;
+    try {
+      return await work;
+    } finally {
+      if (state.active === work) state.active = null;
     }
+  }
 
+  private async sendSealed(state: UploadState, pending: SealedChunk): Promise<boolean> {
+    const { chunk, end } = pending;
     const maxRetries = this.options.maxRetries ?? 3;
-    let retries = 0;
-
-    while (retries <= maxRetries) {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (this.disabled || state.cancelled || pending.identityVersion !== this.identityVersion) return false;
       try {
-        const result = await this.uploadFn!(processedChunk);
+        const result = await this.uploadFn!(copyChunk(chunk));
+        if (this.disabled || state.cancelled) return false;
         if (result.success) {
-          this.lastChunkEventIndex = snapshotEventCount;
-          this.chunkIndex++;
-          // 最终分段（stop）不裁剪：内存收益微乎其微，且要保留 events 供
-          // stop 后的 exportRecording() 使用（非分段模式仅走 final 分支，因此完全向后兼容）
-          if (!isFinal) this.trimUploadedEvents();
-          this.log(`Chunk ${chunk.chunkIndex} uploaded (${newEvents.length} events, final: ${isFinal})`);
+          state.pending = null;
+          state.confirmed = end;
+          state.index++;
+          if (state === this.uploads && !chunk.isFinal && this.status !== 'stopped') {
+            this.trimUploadedEvents();
+          }
           return true;
         }
-        if (!result.shouldRetry) {
-          this.log(`Chunk ${chunk.chunkIndex} upload failed (no retry):`, result.error);
-          return false;
-        }
+        if (!result.shouldRetry) return false;
       } catch (error) {
-        this.log(`Chunk ${chunk.chunkIndex} upload error (attempt ${retries + 1}):`, error);
-        if (retries >= maxRetries) {
+        if (this.disabled || state.cancelled) return false;
+        if (attempt >= maxRetries) {
           this.emitError(error);
           return false;
         }
       }
-      retries++;
-      await new Promise(r => setTimeout(r, Math.min(1000 * Math.pow(2, retries - 1), 10000)));
+      if (attempt < maxRetries) {
+        await new Promise(r => setTimeout(r, Math.min(1000 * Math.pow(2, attempt), 10000)));
+      }
     }
-
     return false;
   }
+
 
   /**
    * 分段上传成功后，从内存 events 头部裁剪掉「已上传且已确认落盘」的前缀。
@@ -588,8 +724,8 @@ export class SessionRecorder {
     // 启用缓存时，必须等事件确认写入 IndexedDB 后才能裁剪。
     const cacheActive = !!this.cacheManager && !this.cacheStopped;
     const trimAbs = cacheActive
-      ? Math.min(this.lastChunkEventIndex, this.lastCachedConfirmedIndex)
-      : this.lastChunkEventIndex;
+      ? Math.min(this.uploads.confirmed, this.lastCachedConfirmedIndex)
+      : this.uploads.confirmed;
 
     const trimCount = trimAbs - this.eventBaseOffset;
     if (trimCount <= 0) return;
@@ -603,12 +739,13 @@ export class SessionRecorder {
   /**
    * 构建 rrweb record() 的完整配置
    */
-  private buildRrwebOptions(): Record<string, any> {
+  private buildRrwebOptions(emitter: object): Record<string, any> {
     const rrwebConfig = this.options.rrwebConfig || {};
     const privacy = rrwebConfig.privacy || {};
 
     const options: Record<string, any> = {
       emit: (event: EventWithTime) => {
+        if (emitter !== this.emitter) return;
         try {
           this.events.push(event);
           this.analyzeEvent(event);
@@ -706,6 +843,24 @@ export class SessionRecorder {
 
   // ==================== 录制生命周期 ====================
 
+  private beginSession(): void {
+    const requested = this.status === 'idle' ? this.sessionId : '';
+    this.resetState();
+    const custom = requested && !inUse(requested);
+    this.sessionId = custom ? requested : this.generateSessionId();
+    if (custom && this.cacheManager instanceof RecordingCache) {
+      this.uploads.lease = this.cacheManager.claim(this.sessionId);
+    }
+    this.startTime = Date.now();
+
+    // 采集元数据
+    this.metadata = this.collectMetadata();
+    if (this.pendingIdentity) {
+      this.metadata.user = this.pendingIdentity;
+      this.pendingIdentity = null;
+    }
+  }
+
   /**
    * 开始录制
    */
@@ -715,35 +870,88 @@ export class SessionRecorder {
       return;
     }
 
-    if (this.status === 'recording') {
+    if (this.emitter || this.status === 'recording') {
       this.log('Already recording');
       return;
     }
 
-    // 如果是暂停状态，不重新初始化；否则清空上一次的数据
-    if (this.status !== 'paused') {
-      this.resetState();
-      this.sessionId = this.generateSessionId();
-      this.startTime = Date.now();
-
-      // 采集元数据
-      this.metadata = this.collectMetadata();
-      if (this.pendingIdentity) {
-        this.metadata.user = this.pendingIdentity;
-        this.pendingIdentity = null;
+    const active = activeRecorders();
+    if (active.has(record)) {
+      if (this.reportingConflict) return;
+      this.reportingConflict = true;
+      try {
+        this.emitError(new Error('Another recorder is using this rrweb instance'));
+      } finally {
+        this.reportingConflict = false;
       }
+      return;
+    }
+    const resuming = this.status === 'paused';
+
+    // 如果是暂停状态，不重新初始化；否则清空上一次的数据
+    if (!resuming) {
+      this.beginSession();
     } else if (this.pausedAt > 0) {
       // 抵消暂停时长，确保 maxDuration 和 duration 不包含暂停时间
       this.startTime += (Date.now() - this.pausedAt);
       this.pausedAt = 0;
     }
 
+    const emitter = {};
+    active.add(record);
+    let released = false;
+    const release = () => {
+      if (!released) active.delete(record);
+      released = true;
+    };
+    // rrweb processors run inside record(), before the stop handle exists.
+    // Apply their controls before assigning any pending events to an owner.
+    const controls: Array<() => void> = [];
+    this.setupControls = controls;
+    const applyControls = () => {
+      if (this.setupControls !== controls) return;
+      this.setupControls = null;
+      for (const run of controls) run();
+    };
     try {
-      const rrwebOptions = this.buildRrwebOptions();
+      this.emitter = emitter;
+      const rrwebOptions = this.buildRrwebOptions(emitter);
 
-      this.stopRecordingFn = record(rrwebOptions) as (() => void);
-
-      this.setStatus('recording');
+      // rrweb can emit synchronously before it returns its cleanup handle.
+      // Deliver those events with a usable handle and an active cache lease.
+      const emit = rrwebOptions.emit as (event: EventWithTime) => void;
+      let initial: EventWithTime[] | null = [];
+      rrwebOptions.emit = (event: EventWithTime) => {
+        if (this.emitter !== emitter) return;
+        if (initial) initial.push(event);
+        else emit(event);
+      };
+      const stop = record(rrwebOptions) as (() => void) | undefined;
+      if (typeof stop !== 'function') throw new Error('rrweb did not return a recording handle');
+      const finish = () => {
+        try { stop(); } finally { release(); }
+      };
+      if (this.emitter !== emitter) {
+        finish();
+        return;
+      }
+      this.stopRecordingFn = finish;
+      const buffered = initial;
+      this.setStatus('recording', () => {
+        // A callback can identify the user, add a tag or cause DOM events.
+        // Append those behind the snapshot rrweb already delivered.
+        try {
+          applyControls();
+          for (const event of buffered) {
+            if (this.emitter !== emitter) return false;
+            emit(event);
+          }
+          return this.emitter === emitter;
+        } finally {
+          initial = null;
+        }
+      });
+      if (this.emitter !== emitter) return;
       this.log('Started recording, sessionId:', this.sessionId);
 
       // 启动路由追踪
@@ -772,15 +980,40 @@ export class SessionRecorder {
         }
       }
 
+      if (this.emitter !== emitter) return;
+
       // 注册页面卸载处理（先清理旧的，防止 pause/resume 泄漏监听器）
       if (this.options.uploadOnUnload !== false) {
         this.unregisterUnloadHandler();
         this.registerUnloadHandler();
       }
     } catch (error) {
+      if (this.emitter !== emitter) {
+        release();
+        return;
+      }
+      this.emitter = null;
+      const stop = this.stopRecordingFn;
+      if (!stop) release();
+      this.stopRecordingFn = null;
+      try { stop?.(); } catch { /* preserve the startup error */ }
+      this.clearTimers();
+      this.stopRouteTracking();
+      this.unregisterUnloadHandler();
       this.log('Failed to start recording:', error);
+      if (resuming) {
+        this.pausedAt = Date.now();
+        this.setStatus('paused');
+      } else {
+        this.pendingIdentity ??= this.metadata?.user ?? null;
+        this.metadata = null;
+        this.setStatus('idle');
+      }
+      applyControls();
       this.emitError(error);
-      this.setStatus('idle');
+    } finally {
+      // A synchronous destroy can end setup before setStatus runs.
+      applyControls();
     }
   }
 
@@ -789,12 +1022,23 @@ export class SessionRecorder {
    * 停止后数据保留在内存中，可通过 exportRecording() 导出
    * 下次 start() 或手动 clearRecording() 时清空
    */
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    const controls = this.setupControls;
+    if (controls) {
+      return new Promise<void>((resolve, reject) => {
+        controls.push(() => { this.finishSession(false).then(resolve, reject); });
+      });
+    }
+    return this.finishSession(false);
+  }
+
+  private async finishSession(switching: boolean): Promise<void> {
     if (this.status !== 'recording' && this.status !== 'paused') {
       return;
     }
 
     // 停止 rrweb 录制
+    this.emitter = null;
     if (this.stopRecordingFn) {
       this.stopRecordingFn();
       this.stopRecordingFn = null;
@@ -817,24 +1061,59 @@ export class SessionRecorder {
     }
 
     this.endTime = Date.now();
+    const stoppedSession = this.sessionId;
+    const cache = this.cacheManager;
+    const writing = this.cacheWrite;
+    const closing = this.uploads;
+    closing.closing = true;
+    // An in-flight identity write can invalidate an anonymous prefix.
+    const cachedAtStop = writing && !closing.cachedUser && this.metadata?.user
+      ? this.eventBaseOffset : Math.max(this.eventBaseOffset, closing.cached);
+    // Capture before status callbacks can restart the recorder. A previous write
+    // may still commit or fail while the closing upload is in flight.
+    const tail = cache && this.eventBaseOffset + this.events.length > 0
+      ? this.cacheChunk(this.cacheChunkWriteIndex, this.events.slice(cachedAtStop - this.eventBaseOffset))
+      : null;
+    const finalUpload = !switching && this.uploadFn && (this.events.length > 0 || this.uploads.index > 0)
+      ? this.uploadChunk(true) : null;
     this.setStatus('stopped');
 
     try {
       let uploadSuccess = false;
-      if (this.uploadFn && this.events.length > 0) {
-        uploadSuccess = await this.uploadChunk(true);
+      if (finalUpload) {
+        uploadSuccess = await finalUpload;
         this.log(uploadSuccess ? 'Stopped recording, upload complete' : 'Stopped recording, final upload failed — cache preserved');
       } else {
         this.log('Stopped recording, data retained for export');
-        uploadSuccess = true;
+        uploadSuccess = !switching;
       }
 
-      if (this.cacheManager && uploadSuccess) {
-        await this.cacheManager.deleteSession(this.sessionId);
+      if (cache && (!closing.lease || await closing.lease.ready)) {
+        if (writing) await writing;
+        if (uploadSuccess) {
+          if (closing.cached || !(cache instanceof RecordingCache)) {
+            await discardRecording(cache, stoppedSession, closing.guard);
+          }
+        } else if (tail && (switching || (!this.disabled && !closing.cancelled))) {
+          if (closing.cached > cachedAtStop) tail.events = tail.events.slice(closing.cached - cachedAtStop);
+          // An acknowledged segment is not proof of a successful final delivery.
+          // Even if every event was persisted, checkpoint the failed operation.
+          const checkpoint = closing.confirmed > 0 ? 'final' : undefined;
+          if (tail.events.length || checkpoint || tail.metadata?.user?.userId !== closing.cachedUser) {
+            const row = {
+              ...tail, lastChunkEventIndex: closing.confirmed, chunkIndex: closing.index,
+              ...(checkpoint ? { pendingDelivery: checkpoint } : {}),
+            };
+            await cache.saveChunk(row);
+          }
+        }
       }
     } catch (error) {
       this.log('Error during stop upload phase:', error);
-      this.emitError(error);
+      if (!this.disabled) this.emitError(error);
+    } finally {
+      if (writing) await writing;
+      closing.lease?.release();
     }
   }
 
@@ -842,10 +1121,15 @@ export class SessionRecorder {
    * 暂停录制（不上传）
    */
   pause(): void {
+    if (this.setupControls) {
+      this.setupControls.push(() => this.pause());
+      return;
+    }
     if (this.status !== 'recording') {
       return;
     }
 
+    this.emitter = null;
     if (this.stopRecordingFn) {
       this.stopRecordingFn();
       this.stopRecordingFn = null;
@@ -885,12 +1169,37 @@ export class SessionRecorder {
     }, interval) as unknown as number;
   }
 
+  private cacheChunk(cacheChunkIndex: number, events: EventWithTime[]) {
+    this.uploads.guard ??= createRecoveryGuard(this.sessionId);
+    return {
+      recoveryGuard: this.uploads.guard,
+      sessionId: this.sessionId,
+      cacheChunkIndex,
+      events,
+      tags: [...this.tags],
+      startTime: this.startTime,
+      url: window.location.href,
+      userAgent: navigator.userAgent,
+      screenResolution: `${window.screen.width}x${window.screen.height}`,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      updatedAt: Date.now(),
+      lastChunkEventIndex: this.uploads.confirmed,
+      chunkIndex: this.uploads.index,
+      metadata: this.metadata || undefined,
+    };
+  }
+
   /**
    * 增量保存到缓存（只写入自上次缓存以来的新事件）
    * 每次调用写入一个新的 cache chunk 条目，而非覆盖一个不断膨胀的大条目
    */
   private saveToCache(): void {
     if (!this.cacheManager || this.events.length === 0 || this.cacheStopped) {
+      return;
+    }
+
+    if (this.cacheWrite) {
+      this.cacheQueued = true;
       return;
     }
 
@@ -906,37 +1215,85 @@ export class SessionRecorder {
     // 同步推进（乐观），防止下次 saveToCache 重复 slice 相同事件
     this.lastCachedEventIndex = writtenUpToAbs;
 
-    this.cacheManager.saveChunk({
-      sessionId: this.sessionId,
-      cacheChunkIndex,
-      events: newEvents,
-      tags: this.tags,
-      startTime: this.startTime,
-      url: window.location.href,
-      userAgent: navigator.userAgent,
-      screenResolution: `${window.screen.width}x${window.screen.height}`,
-      viewport: { width: window.innerWidth, height: window.innerHeight },
-      updatedAt: Date.now(),
-      lastChunkEventIndex: this.lastChunkEventIndex,
-      chunkIndex: this.chunkIndex,
-      metadata: this.metadata || undefined,
-    }).then(() => {
-      if (this.cacheStopped) return;
-      // 仅在确认落盘后推进「已确认缓存」水位，供内存裁剪安全使用
-      this.lastCachedConfirmedIndex = Math.max(this.lastCachedConfirmedIndex, writtenUpToAbs);
+    const savingSession = this.uploads;
+    const chunk = this.cacheChunk(cacheChunkIndex, newEvents);
+    const cache = this.cacheManager;
+    const ready = savingSession.lease?.ready ?? true;
+    const save = (granted: boolean) => {
+      if (!granted) return Promise.reject(new Error('Recording cache busy'));
+      return cache.saveChunk(chunk);
+    };
+    const writing = (typeof ready === 'boolean' ? save(ready) : ready.then(save)).then(() => {
+      savingSession.cached = writtenUpToAbs;
+      savingSession.cachedUser = chunk.metadata?.user?.userId;
+      if (this.cacheStopped || savingSession !== this.uploads) return;
       // 已上传但此前因未确认落盘而暂留内存的事件，现在可安全裁剪
       this.trimUploadedEvents();
       this.log('Saved to cache (incremental)');
     }).catch(() => {
-      if (this.cacheStopped) return;
+      if (this.cacheStopped || savingSession !== this.uploads) return;
       this.lastCachedEventIndex = Math.min(this.lastCachedEventIndex, startAbs);
       this.log('Failed to save cache chunk, will retry next interval');
-    });
+    }).finally(() => this.finishCacheWrite(writing));
+    this.cacheWrite = writing;
+  }
+
+  private finishCacheWrite(writing: Promise<void>): void {
+    if (this.cacheWrite !== writing) return;
+    this.cacheWrite = null;
+    if (this.cacheQueued) {
+      this.cacheQueued = false;
+      this.saveToCache();
+    }
+  }
+
+  // A paused recorder may never emit another event. Bind already persisted
+  // anonymous rows in write order, even if the first write is still pending.
+  private persistOwner(): void {
+    const cache = this.cacheManager;
+    if (!cache || !this.lastCachedEventIndex || this.cacheStopped) return;
+    const state = this.uploads;
+    const marker = this.cacheChunk(this.cacheChunkWriteIndex++, []);
+    const writing = Promise.resolve(this.cacheWrite).then(async () => {
+      const user = marker.metadata?.user;
+      if (!state.cached || !user) return;
+      try {
+        await cache.saveChunk(marker);
+      } catch {
+        // Optional traits or tags can be uncloneable or exceed the quota.
+        // Retry the identity alone before giving up on this cached prefix.
+        try {
+          await cache.saveChunk({
+            ...marker, tags: [],
+            metadata: { ...marker.metadata!, user: { userId: user.userId, identifiedAt: user.identifiedAt } },
+          });
+        } catch (error) {
+          // Do not leave an identified recording eligible for anonymous replay.
+          // This session has a confirmed write and still holds its cache lease.
+          try {
+            await discardRecording(cache, marker.sessionId, state.guard, true);
+          } catch {
+            // The cache remains ineligible for recovery here. Report the
+            // original write failure even if the subsequent cleanup failed.
+            throw error;
+          }
+          state.cached = 0;
+          if (state === this.uploads && !this.cacheStopped) {
+            this.lastCachedEventIndex = this.eventBaseOffset;
+          }
+          throw error;
+        }
+      }
+      state.cachedUser = user.userId;
+    }).catch(error => {
+      if (!this.disabled) this.emitError(error);
+    }).finally(() => this.finishCacheWrite(writing));
+    this.cacheWrite = writing;
   }
 
   /**
    * 恢复缓存的录制
-   * 合并所有缓存 chunk → 按 timestamp+type 去重 → 跳过已上传部分 → 分段上传
+   * 按缓存块顺序合并事件，保留同一毫秒内的多次操作，跳过已确认部分后分段上传
    */
   private async recoverCachedRecordings(): Promise<void> {
     if (!this.cacheManager) return;
@@ -953,61 +1310,88 @@ export class SessionRecorder {
 
     for (const session of sessions) {
       const sessionId = session.sessionId;
+      if (this.disabled) return;
+      if (unconfirmedDeletes().has(sessionId)) continue;
+      const lease = claimCache(sessionId);
       try {
-        const chunks = await this.cacheManager.getSessionChunks(sessionId);
-        if (chunks.length === 0) {
-          await this.cacheManager.deleteSession(sessionId);
+        const granted = typeof lease.ready === 'boolean' ? lease.ready : await lease.ready;
+        if (!granted || this.disabled) continue;
+        const rows = await this.cacheManager.getSessionChunks(sessionId);
+        // Cleanup runs concurrently. Recheck retention on every row, including
+        // sessions with a fresh tail and expired earlier snapshots.
+        const now = Date.now();
+        const maxAge = this.options.cache?.maxAge ?? DEFAULT_MAX_AGE;
+        const chunks = rows.filter(row => now - row.updatedAt <= maxAge);
+        if (this.disabled) return;
+        // An empty read can also mean a failed transaction. Never delete on it.
+        if (!chunks.length) continue;
+        // Never combine a conflicting legacy record and a newer stream.
+        if (rows.length > 1 && rows.some(row => !row.sessionId && row.id === sessionId)) continue;
+        const decision = recoveryDecision(sessionId, rows);
+        if (decision.action === 'skip') continue;
+        if (decision.action === 'discard' && decision.guard) {
+          await discardRecording(this.cacheManager, sessionId, decision.guard, false, rows);
+          forgetDiscard(decision.guard);
           continue;
         }
+        if (!belongsTo(rows, this.currentUser)) {
+          this.deferredRecovery = true;
+          continue;
+        }
+        const identityVersion = this.identityVersion;
+        const owner = this.currentUser;
+        const stillCurrent = () => !this.disabled && identityVersion === this.identityVersion &&
+          owner === this.currentUser;
+        const checkpoint = chunks.find(row => 'pendingDelivery' in row);
+        const delivery = checkpoint && 'pendingDelivery' in checkpoint ? checkpoint.pendingDelivery : undefined;
+        if (delivery && delivery !== 'final') continue;
 
         chunks.sort((a, b) => a.cacheChunkIndex - b.cacheChunkIndex);
 
         const allEvents: EventWithTime[] = [];
-        const seen = new Set<string>();
+        const seenTags = new Set<string>();
         const allTags: TagInfo[] = [];
         const sessionStartTime = chunks[0].startTime;
         let latestUpdatedAt = 0;
         const firstChunk = chunks[0];
 
         for (const cached of chunks) {
-          for (const event of cached.events) {
-            const key = `${event.timestamp}-${event.type}`;
-            if (!seen.has(key)) {
-              seen.add(key);
-              allEvents.push(event);
-            }
-          }
+          // Chunk indices already order disjoint writes. Different rrweb
+          // mutations can have the same type and millisecond timestamp.
+          for (const event of cached.events) allEvents.push(event);
           if (cached.tags) {
             for (const tag of cached.tags) {
               const tagKey = `${tag.timestamp}-${tag.name}`;
-              if (!seen.has(tagKey)) {
-                seen.add(tagKey);
+              if (!seenTags.has(tagKey)) {
+                seenTags.add(tagKey);
                 allTags.push(tag);
               }
             }
           }
           if (cached.updatedAt > latestUpdatedAt) latestUpdatedAt = cached.updatedAt;
         }
-        allEvents.sort((a, b) => a.timestamp - b.timestamp);
 
-        const maxLastChunkIdx = Math.max(...chunks.map(c => c.lastChunkEventIndex ?? 0));
+        // The confirmation count is absolute. After eviction it cannot be
+        // interpreted as an offset into the surviving events.
+        const complete = chunks.every((chunk, i) => (chunk.cacheChunkIndex ?? 0) === i);
+        const maxLastChunkIdx = complete
+          ? Math.max(...chunks.map(c => c.lastChunkEventIndex ?? 0)) : 0;
         const pendingEvents = maxLastChunkIdx > 0 ? allEvents.slice(maxLastChunkIdx) : allEvents;
 
-        if (pendingEvents.length === 0) {
-          await this.cacheManager.deleteSession(sessionId);
+        const emptyFinal = delivery === 'final' && pendingEvents.length === 0;
+        if (pendingEvents.length === 0 && !emptyFinal) {
+          await discardRecording(this.cacheManager, sessionId, decision.guard, false, rows);
           this.log('Recovered session (all events already uploaded):', sessionId);
           continue;
         }
 
-        // 恢复 chunk 必须以 FullSnapshot 开头且 node id 空间自洽：
-        // rrweb 的增量 Mutation 通过 parentId 引用 mirror 中已存在的节点，
-        // 仅 prepend 初始快照（只含起始节点）无法覆盖"已上传增量所创建的中间节点"，
-        // 会导致回放时 99% 的 Mutation 找不到父节点而冻屏。
-        // 正确做法：从缓存中【最后一个】FullSnapshot 切到末尾（含其紧邻的 Meta），
-        // 这样 [快照 + 其后全部增量] 的 id 依赖链完整、可回放。
+        // Rebuild the baseline at the first unconfirmed event. Starting at a
+        // later checkout would silently discard unacknowledged events.
         let recoveryEvents = pendingEvents;
-        const lastFullIdx = allEvents.map(e => e.type).lastIndexOf(2);
-        if (lastFullIdx >= 0) {
+        const boundary = maxLastChunkIdx;
+        const snapshotLimit = allEvents[boundary]?.type === 4 ? boundary + 1 : boundary;
+        const lastFullIdx = allEvents.map(e => e.type).lastIndexOf(2, snapshotLimit);
+        if (!emptyFinal && lastFullIdx >= 0) {
           let startIdx = lastFullIdx;
           // 带上紧邻在 FullSnapshot 之前的 Meta 事件（rrweb checkout 会成对产生）
           if (startIdx > 0 && allEvents[startIdx - 1].type === 4) {
@@ -1029,7 +1413,8 @@ export class SessionRecorder {
         const RECOVERY_CHUNK_SIZE = 5000;
         let allSuccess = true;
 
-        for (let i = 0; i < recoveryEvents.length; i += RECOVERY_CHUNK_SIZE) {
+        for (let i = 0; i < Math.max(1, recoveryEvents.length); i += RECOVERY_CHUNK_SIZE) {
+          if (!stillCurrent()) return;
           const slice = recoveryEvents.slice(i, i + RECOVERY_CHUNK_SIZE);
           const isFinal = i + RECOVERY_CHUNK_SIZE >= recoveryEvents.length;
 
@@ -1049,31 +1434,30 @@ export class SessionRecorder {
               duration: latestUpdatedAt - sessionStartTime,
               visitedUrls: firstChunk.url ? [firstChunk.url] : [],
             },
-            metadata: i === 0 ? firstChunk.metadata : undefined,
+            metadata: i === 0
+              ? chunks.find(c => c.metadata?.user)?.metadata ?? firstChunk.metadata : undefined,
             isRecovery: true,
           };
 
-          let processedChunk: RecordingChunk = chunk;
-          if (this.options.beforeUpload) {
-            try {
-              processedChunk = this.options.beforeUpload(chunk);
-            } catch (e) {
-              this.log('beforeUpload threw during recovery, using original chunk:', e);
-            }
-          }
+          // A failed transformation must leave the session available for a
+          // later attempt. Never fall back to sending the unprocessed recording.
+          const processedChunk = this.options.beforeUpload
+            ? copyChunk(prepared(this.options.beforeUpload(copyChunk(chunk)))) : chunk;
 
           const maxRetries = this.options.maxRetries ?? 3;
           let success = false;
           let retries = 0;
 
           while (retries <= maxRetries) {
+            if (!stillCurrent()) return;
             try {
-              const result = await this.uploadFn!(processedChunk);
+              const result = await this.uploadFn!(copyChunk(processedChunk));
+              if (this.disabled) return;
               if (result.success) {
                 success = true;
                 break;
               }
-              if (!result.shouldRetry) break;
+              if (!result.shouldRetry || retries >= maxRetries) break;
             } catch (error) {
               this.log(`Recovery chunk upload error (attempt ${retries + 1}):`, error);
               if (retries >= maxRetries) break;
@@ -1092,12 +1476,14 @@ export class SessionRecorder {
         }
 
         if (allSuccess) {
-          await this.cacheManager.deleteSession(sessionId);
+          await discardRecording(this.cacheManager, sessionId, decision.guard, false, rows);
           this.log('Fully recovered session:', sessionId,
             `(${recoveryEvents.length} events from last FullSnapshot)`);
         }
       } catch (error) {
         this.log('Failed to recover cached session:', error);
+      } finally {
+        lease.release();
       }
     }
   }
@@ -1121,15 +1507,16 @@ export class SessionRecorder {
    * （如缓存断层），不应作为自包含 chunk 上传。
    */
   private recoveryStreamConsistent(events: EventWithTime[]): boolean {
-    const fullSnapshot = events.find(e => e.type === 2);
-    if (!fullSnapshot) return false;
-
+    if (!events.some(e => e.type === 2)) return false;
     const ids = new Set<number>();
-    this.collectNodeIds((fullSnapshot as any).data?.node, ids);
 
     let total = 0;
     let miss = 0;
     for (const e of events) {
+      if (e.type === 2) {
+        ids.clear();
+        this.collectNodeIds((e as any).data?.node, ids);
+      }
       if (e.type === 3 && (e as any).data?.source === 0) {
         const adds = (e as any).data.adds;
         if (Array.isArray(adds)) {
@@ -1149,7 +1536,13 @@ export class SessionRecorder {
   /**
    * 清理定时器
    */
+  private clearChunkRetry(): void {
+    if (this.chunkRetry !== null) clearTimeout(this.chunkRetry);
+    this.chunkRetry = null;
+  }
+
   private clearTimers(): void {
+    this.clearChunkRetry();
     if (this.cacheTimer) {
       clearInterval(this.cacheTimer);
       this.cacheTimer = null;
@@ -1168,22 +1561,37 @@ export class SessionRecorder {
    * 使用 pagehide 替代 beforeunload：移动端 WebView 更可靠，且不阻止 bfcache
    */
   private registerUnloadHandler(): void {
+    const emitter = this.emitter;
     this.unloadHandler = () => {
-      if (this.status !== 'recording' || this.events.length === 0) return;
+      if (emitter !== this.emitter || this.status !== 'recording' || this.events.length === 0) return;
 
       // 优先使用 sendBeacon 投递未上传数据
       if (this.options.beaconUrl && typeof navigator.sendBeacon === 'function') {
         try {
-          const payload = JSON.stringify({
-            sessionId: this.sessionId,
-            events: this.events.slice(this.lastChunkEventIndex - this.eventBaseOffset),
-            metadata: this.metadata || undefined,
-            summary: this.buildSummary(),
-            timestamp: Date.now(),
-          });
+          const events = this.events.slice(this.uploads.confirmed - this.eventBaseOffset);
+          if (!events.length) return;
+          const timestamp = Date.now();
+          const beacon = {
+            sessionId: this.sessionId, events,
+            metadata: this.metadata || undefined, summary: this.buildSummary(), timestamp,
+          };
+          let payload: Record<string, unknown> = beacon;
+          if (this.options.beforeUpload) {
+            const processed = prepared(this.options.beforeUpload(copyChunk({
+              ...beacon, chunkIndex: this.uploads.index, isFinal: true,
+              startTime: this.startTime, endTime: timestamp, tags: this.tags,
+            })));
+            // The hook sees a complete chunk. Keep the beacon's wire shape
+            // without merging any raw fields back into the processed result.
+            const body: Record<string, unknown> = { ...processed };
+            for (const key of ['chunkIndex', 'isFinal', 'startTime', 'endTime', 'tags']) delete body[key];
+            payload = body;
+          }
+          const body = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+          if (emitter !== this.emitter) return;
           const sent = navigator.sendBeacon(
             this.options.beaconUrl,
-            new Blob([payload], { type: 'application/json' }),
+            body,
           );
           if (sent) {
             this.log('Page hide, sent via sendBeacon');
@@ -1194,6 +1602,7 @@ export class SessionRecorder {
         }
       }
 
+      if (emitter !== this.emitter) return;
       this.saveToCache();
       this.log('Page hide, saved to cache');
     };
@@ -1202,7 +1611,7 @@ export class SessionRecorder {
 
     if (this.options.saveOnVisibilityHidden === true) {
       this.visibilityHandler = () => {
-        if (document.visibilityState === 'hidden' && this.status === 'recording' && this.events.length > 0) {
+        if (emitter === this.emitter && document.visibilityState === 'hidden' && this.status === 'recording' && this.events.length > 0) {
           this.saveToCache();
           this.log('Visibility hidden, saved to cache');
         }
@@ -1225,10 +1634,40 @@ export class SessionRecorder {
     }
   }
 
+  private resumeRecovery(): void {
+    if (this.disabled || !this.deferredRecovery || this.switchingWrites.size || this.currentUser === undefined) return;
+    this.deferredRecovery = false;
+    void this.recoverCachedRecordings().catch(() => {});
+  }
+
+  // Register before notifying status listeners: destroy() can run inside
+  // that notification. Only wait for local writes, never start an upload here.
+  private closeForSwitch(): void {
+    let finish!: () => void;
+    const writing = new Promise<void>(resolve => { finish = resolve; });
+    this.switchingWrites.add(writing);
+    this.deferredRecovery = true;
+    void this.finishSession(true).catch(error => {
+      if (!this.disabled) this.emitError(error);
+    }).finally(() => {
+      this.switchingWrites.delete(writing);
+      finish();
+      this.resumeRecovery();
+    });
+  }
+
+  private releaseCache(): void {
+    const { lease, closing } = this.uploads;
+    if (!lease || closing) return;
+    if (this.cacheWrite) void this.cacheWrite.then(lease.release, lease.release);
+    else lease.release();
+  }
+
   /**
    * 重置状态
    */
   private resetState(): void {
+    this.releaseCache();
     this.events = [];
     this.tags = [];
     this.sessionId = '';
@@ -1246,14 +1685,14 @@ export class SessionRecorder {
     this.inputCount = 0;
     this.scrollCount = 0;
     this.selectionCount = 0;
-    this.chunkIndex = 0;
-    this.lastChunkEventIndex = 0;
+    this.uploads = new UploadState();
+    this.emitter = null;
+    this.cacheWrite = null;
+    this.cacheQueued = false;
     this.lastCachedEventIndex = 0;
-    this.lastCachedConfirmedIndex = 0;
     this.eventBaseOffset = 0;
     this.cacheChunkWriteIndex = 0;
     this.cacheStopped = false;
-    this.uploadingChunk = false;
   }
 
   // ==================== 公开 API ====================
@@ -1276,7 +1715,7 @@ export class SessionRecorder {
    * 设置会话 ID（用于关联外部系统，如 logger）
    */
   setSessionId(id: string): void {
-    if (this.status === 'idle') {
+    if (this.status === 'idle' && !this.setupControls) {
       this.sessionId = id;
     } else {
       this.log('Cannot set sessionId while recording');
@@ -1288,16 +1727,41 @@ export class SessionRecorder {
    * 身份信息会写入 metadata 并作为 rrweb 自定义事件记录到时间线
    */
   identify(userId: string, traits?: Record<string, any>): void {
+    if (this.setupControls) {
+      this.setupControls.push(() => this.identify(userId, traits));
+      return;
+    }
     if (!this.isEnabled()) return;
 
+    const previous = this.currentUser;
+    if (previous !== userId) this.identityVersion++;
     const identity: UserIdentity = {
       userId,
       traits,
       identifiedAt: Date.now(),
     };
 
-    if (this.metadata) {
-      this.metadata.user = identity;
+    // Unconfirmed anonymous chunks also belong to the old credentials.
+    // Reusing their index or retrying them as the new user is unsafe.
+    if (previous !== userId && (previous !== undefined || this.uploads.pending || this.uploads.active) &&
+        (this.status === 'recording' || this.status === 'paused')) {
+      // Credentials may already have changed. Keep the previous recording
+      // local until its owner returns, and never relabel its events.
+      const paused = this.status === 'paused';
+      this.pendingIdentity = identity;
+      this.closeForSwitch();
+      if (this.disabled || this.getStatus() !== 'stopped' || this.pendingIdentity !== identity) return;
+      if (paused) {
+        this.beginSession();
+        this.pausedAt = Date.now();
+        this.setStatus('paused');
+      } else {
+        this.start();
+      }
+      if (this.currentUser !== userId) return;
+    } else if (this.metadata && this.status !== 'stopped') {
+      this.metadata = { ...this.metadata, user: identity };
+      if (previous === undefined) this.persistOwner();
     } else {
       this.pendingIdentity = identity;
     }
@@ -1314,6 +1778,7 @@ export class SessionRecorder {
       }
     }
 
+    this.resumeRecovery();
     this.log('User identified:', userId);
   }
 
@@ -1343,7 +1808,10 @@ export class SessionRecorder {
    * 获取会话元数据
    */
   getMetadata(): SessionMetadata | null {
-    return this.metadata;
+    if (!this.metadata) return null;
+    const metadata = { ...this.metadata };
+    if (metadata.user) metadata.user = { ...metadata.user };
+    return metadata;
   }
 
   /**
@@ -1447,7 +1915,7 @@ export class SessionRecorder {
         width: window.innerWidth,
         height: window.innerHeight,
       },
-      metadata: this.metadata || undefined,
+      metadata: this.getMetadata() || undefined,
       summary: this.buildSummary(),
     };
 
@@ -1466,7 +1934,7 @@ export class SessionRecorder {
    * 在 exportRecording() 之后调用，释放内存
    */
   clearRecording(): void {
-    if (this.status === 'recording') {
+    if (this.setupControls || this.status === 'recording') {
       this.log('Cannot clear while recording');
       return;
     }
@@ -1479,6 +1947,10 @@ export class SessionRecorder {
    * 与 stop() 不同，destroy() 不会尝试上传数据
    */
   destroy(): void {
+    this.disabled = true;
+    if (this.cacheManager instanceof RecordingCache) this.cacheManager.dispose(this.cacheWrite, this.switchingWrites);
+    this.uploads.cancelled = true;
+    this.emitter = null;
     if (this.stopRecordingFn) {
       this.stopRecordingFn();
       this.stopRecordingFn = null;
@@ -1489,7 +1961,6 @@ export class SessionRecorder {
     this.setStatus('stopped');
     this.resetState();
     this.cacheManager = null;
-    this.disabled = true;
     this.log('Destroyed');
   }
 }

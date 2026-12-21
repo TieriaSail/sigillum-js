@@ -114,3 +114,40 @@ export function detectSwipe(
     duration,
   };
 }
+
+// One installation per host method. A delegated wrapper may outlive its
+// subscribers, so the original call must remain valid even during teardown.
+type MethodObserver = (receiver: unknown, first: any) => void;
+const hooks = new WeakMap<Function, { listeners: Set<MethodObserver>; restore: () => void }>();
+
+export function observeMethod(
+  host: any, key: string, listener: MethodObserver,
+): () => void {
+  const original = host[key];
+  if (typeof original !== 'function') return () => {};
+  let hook = hooks.get(original);
+  if (!hook) {
+    const group = new Set<MethodObserver>();
+    const own = Object.prototype.hasOwnProperty.call(host, key);
+    const wrapper = function (this: unknown, first: unknown) {
+      for (const observe of [...group]) {
+        if (!group.has(observe)) continue;
+        try { observe(this, first); } catch { /* keep dispatch independent */ }
+      }
+      return Reflect.apply(original, this, arguments);
+    };
+    if (!Reflect.set(host, key, wrapper)) return () => {};
+    const restore = () => {
+      if (host[key] !== wrapper) return;
+      if (own) Reflect.set(host, key, original);
+      else Reflect.deleteProperty(host, key);
+    };
+    hook = { listeners: group, restore };
+    hooks.set(wrapper, hook);
+  }
+  const { listeners, restore } = hook;
+  listeners.add(listener);
+  return () => {
+    if (listeners.delete(listener) && !listeners.size) restore();
+  };
+}

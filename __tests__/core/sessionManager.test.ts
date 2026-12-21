@@ -224,3 +224,65 @@ describe('SessionManager', () => {
     });
   });
 });
+
+it('retains failed bytes and advances the acknowledged prefix only over consecutive chunks', async () => {
+  let fail!: () => void;
+  const sent: string[] = [];
+  const manager = new SessionManager({
+    maxRetries: 0,
+    onChunkUpload: async chunk => {
+      sent.push(JSON.stringify(chunk));
+      if (sent.length === 1) {
+        chunk.events.length = 0;
+        return new Promise(resolve => { fail = () => resolve({success: false, shouldRetry: false}); });
+      }
+      return {success: true};
+    },
+  });
+  manager.initSession({platform: 'wechat', sdkVersion: '1'});
+  const events = makeEvents(3);
+  const first = manager.uploadChunk(events.slice(0,1), makeSummary(), false);
+  await manager.uploadChunk(events.slice(0,2), makeSummary(), false);
+  expect(manager.getChunkIndex()).toBe(0);
+  fail();
+  await first;
+  await manager.uploadChunk(events, makeSummary(), true);
+  expect(sent[2]).toBe(sent[0]);
+  expect(sent.map(raw => JSON.parse(raw)).map(c =>
+    [c.chunkIndex,c.isFinal,c.events.map((e: TrackEvent) => e.timestamp)]
+  )).toEqual([[0,false,[1000]], [1,false,[1100]], [0,false,[1000]], [2,true,[1200]]]);
+  expect(manager.getChunkIndex()).toBe(3);
+});
+
+it('isolates a previous session’s failure from the current cursor', async () => {
+  let fail!: () => void;
+  const send = vi.fn().mockImplementationOnce(() => new Promise(resolve => {
+    fail = () => resolve({success: false});
+  })).mockResolvedValue({success: true});
+  const manager = new SessionManager({ maxRetries: 0, onChunkUpload: send });
+  const meta = { platform: 'wechat', sdkVersion: '1' };
+  manager.initSession(meta);
+  const old = manager.uploadChunk(makeEvents(1), makeSummary(), false);
+  manager.initSession(meta);
+  await manager.uploadChunk(makeEvents(2), makeSummary(), false);
+  fail();
+  await old;
+  await manager.uploadChunk(makeEvents(3), makeSummary(), true);
+  expect(send.mock.calls[2][0]).toMatchObject({ chunkIndex: 1, isFinal: true });
+  expect(send.mock.calls[2][0].events).toHaveLength(1);
+});
+
+
+it('reuses a failed final segment without allocating a second end marker', async () => {
+  const send = vi.fn().mockResolvedValueOnce({ success: false, shouldRetry: false })
+    .mockResolvedValue({ success: true });
+  const manager = new SessionManager({ maxRetries: 0, onChunkUpload: send });
+  manager.initSession({ platform: 'wechat', sdkVersion: '1' });
+  await manager.uploadChunk(makeEvents(1), makeSummary(), true);
+  expect(manager.getChunkIndex()).toBe(0);
+  await manager.uploadChunk(makeEvents(1), makeSummary(), true);
+  await manager.uploadChunk(makeEvents(1), makeSummary(), true);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(send.mock.calls[1][0]).toEqual(send.mock.calls[0][0]);
+  expect(manager.getChunkIndex()).toBe(1);
+});

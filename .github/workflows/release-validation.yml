@@ -1,0 +1,113 @@
+name: Validate release archive
+
+on:
+  workflow_call:
+    outputs:
+      sha256:
+        value: ${{ jobs.candidate.outputs.sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run verify
+      - id: hash
+        run: echo "sha256=$(sha256sum .release-candidate/package.tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          if-no-files-found: error
+          include-hidden-files: true
+          path: |
+            .release-candidate/package.tgz
+            .release-candidate/manifest.json
+
+  consumer:
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CANDIDATE_SHA256: ${{ needs.candidate.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 20
+      - run: npm ci
+      - run: npm run typecheck && npm run build && npm test
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: .release-candidate
+      - run: node scripts/candidate.mjs verify && node scripts/consume.mjs
+
+  browser:
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, firefox, webkit]
+    env:
+      CANDIDATE_SHA256: ${{ needs.candidate.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: .release-candidate
+      - run: node scripts/candidate.mjs verify
+      - run: npm ci && npm ci --prefix scripts/browser --ignore-scripts
+      - run: scripts/browser/node_modules/.bin/playwright install --with-deps ${{ matrix.engine }}
+      - run: node scripts/browser/check.mjs ${{ matrix.engine }}
+        env:
+          HOSTED_RUNNER: ${{ runner.environment }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ matrix.engine }}
+          path: .release-candidate/${{ matrix.engine }}.json
+          if-no-files-found: error
+          include-hidden-files: true
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-${{ matrix.engine }}
+          path: .release-candidate/*-failure.png
+          include-hidden-files: true
+
+  reports:
+    needs: [candidate, consumer, browser]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CANDIDATE_SHA256: ${{ needs.candidate.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: .release-candidate
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: report-*
+          merge-multiple: true
+          path: .release-candidate
+      - run: node scripts/candidate.mjs reports

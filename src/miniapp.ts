@@ -46,23 +46,35 @@ export function createMiniAppRecorder(
   options: MiniAppRecorderOptions & { platform?: 'wechat'; appVersion?: string },
 ): MiniAppRecorderInstance {
   const adapter = new WechatAdapter({ monitoring: options.monitoring });
-  const recorder = new EventRecorder(options);
+  const recorder = new EventRecorder(options, detach);
   const interceptor = adapter.createEventInterceptor((event: TrackEvent) => {
     recorder.captureEvent(event);
   });
 
   const unsubscribers: Unsubscribe[] = [];
+  let destroyed = false;
+  let generation = 0;
+
+  function detach(): void {
+    generation++;
+    interceptor.stop();
+    for (const unsubscribe of unsubscribers.splice(0)) {
+      try { unsubscribe(); } catch { /* stale callbacks are also guarded */ }
+    }
+  }
 
   const instance: MiniAppRecorderInstance = {
     start() {
-      unsubscribers.forEach(unsub => unsub());
-      unsubscribers.length = 0;
-
+      if (destroyed || recorder.getStatus() === 'recording' || recorder.getStatus() === 'paused') return;
+      const previous = ++generation;
+      const current = () => generation === previous && !destroyed;
       recorder.start(adapter.platform, options.appVersion);
+      if (!current() || recorder.getStatus() !== 'recording') return;
       interceptor.start();
 
       unsubscribers.push(
         adapter.onPageShow((page) => {
+          if (!current()) return;
           const from = recorder.getCurrentPage();
           recorder.setCurrentPage(page.path);
           recorder.captureEvent({
@@ -75,6 +87,7 @@ export function createMiniAppRecorder(
 
       unsubscribers.push(
         adapter.onPageHide((page) => {
+          if (!current()) return;
           adapter.emitScrollDepth((e) => recorder.captureEvent(e), page.path);
           recorder.captureEvent({
             type: 'page_leave',
@@ -86,6 +99,7 @@ export function createMiniAppRecorder(
 
       unsubscribers.push(
         adapter.onAppHide(() => {
+          if (!current()) return;
           recorder.captureEvent({
             type: 'app_hide',
             timestamp: Date.now(),
@@ -97,6 +111,7 @@ export function createMiniAppRecorder(
 
       unsubscribers.push(
         adapter.onAppShow(() => {
+          if (!current()) return;
           instance.resume();
           recorder.captureEvent({
             type: 'app_show',
@@ -108,9 +123,6 @@ export function createMiniAppRecorder(
     },
 
     async stop() {
-      interceptor.stop();
-      unsubscribers.forEach(unsub => unsub());
-      unsubscribers.length = 0;
       await recorder.stop();
     },
 
@@ -120,17 +132,19 @@ export function createMiniAppRecorder(
     },
 
     resume() {
+      if (destroyed || recorder.getStatus() !== 'paused') return;
       recorder.resume();
+      if (recorder.getStatus() !== 'recording') return;
       interceptor.start();
     },
 
     destroy() {
-      interceptor.stop();
-      unsubscribers.forEach(unsub => unsub());
-      unsubscribers.length = 0;
+      if (destroyed) return;
+      destroyed = true;
+      detach();
       recorder.destroy();
       adapter.destroy();
-      globalInstance = null;
+      if (globalInstance === instance) globalInstance = null;
     },
 
     track(type: string, e: MiniAppEventObject) {

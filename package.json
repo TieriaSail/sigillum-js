@@ -86,7 +86,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "prepublishOnly": "npm run typecheck && npm run test && npm run build"
+    "verify": "npm run typecheck && npm run build && npm test && node scripts/candidate.mjs create && node scripts/consume.mjs && node scripts/barriers.mjs",
+    "prepublishOnly": "node -e \"throw new Error('Publish only a verified package.tgz')\""
   },
   "dependencies": {
     "rrweb": "^2.0.1"

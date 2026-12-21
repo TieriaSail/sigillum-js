@@ -23,6 +23,8 @@ export class EventRecorder {
   private options: MiniAppRecorderOptions;
   private buffer: EventBuffer;
   private session: SessionManager;
+  private destroying = false;
+  private closing = new Set<SessionManager>();
   private status: MiniAppRecordingStatus = 'idle';
 
   private tapCount = 0;
@@ -37,7 +39,7 @@ export class EventRecorder {
   private recordingStartTime = 0;
   private elapsedBeforePause = 0;
 
-  constructor(options: MiniAppRecorderOptions) {
+  constructor(options: MiniAppRecorderOptions, private readonly onStop?: () => void) {
     this.options = options;
     this.buffer = new EventBuffer(options.maxEvents ?? 50000);
     this.session = new SessionManager(options);
@@ -46,20 +48,23 @@ export class EventRecorder {
   // ==================== 生命周期 ====================
 
   start(platform: string, appVersion?: string): void {
-    if (this.status === 'recording') return;
+    if (this.destroying || this.status === 'recording') return;
     if (this.status === 'paused') return;
 
     this.resetCounters();
     this.buffer.clear();
     this.recordingStartTime = Date.now();
     this.elapsedBeforePause = 0;
+    this.session = new SessionManager(this.options);
     this.session.initSession({
       platform,
       sdkVersion: SDK_VERSION,
       appVersion,
     });
 
+    const session = this.session;
     this.setStatus('recording');
+    if (session !== this.session || this.getStatus() !== 'recording') return;
 
     this.captureEvent({
       type: 'session_start',
@@ -67,15 +72,14 @@ export class EventRecorder {
       data: { platform, sdkVersion: SDK_VERSION, appVersion },
     });
 
-    this.startMaxDurationTimer();
-    this.startChunkTimer();
+    if (session === this.session && this.getStatus() === 'recording') {
+      this.startMaxDurationTimer();
+      this.startChunkTimer();
+    }
   }
 
   async stop(): Promise<void> {
     if (this.status !== 'recording' && this.status !== 'paused') return;
-
-    const prev = this.status;
-    this.status = 'stopped';
 
     const endEvent: TrackEvent = {
       type: 'session_end',
@@ -86,29 +90,7 @@ export class EventRecorder {
       this.buffer.forceAppend(endEvent);
     }
 
-    this.clearTimers();
-    this.session.markEnd();
-
-    try {
-      this.options.onStatusChange?.('stopped', prev);
-    } catch {
-      // silent
-    }
-
-    if (this.options.chunkedUpload?.enabled && this.options.onChunkUpload) {
-      await this.session.uploadChunk(
-        this.buffer.getEvents(),
-        this.buildSummary(),
-        true,
-      );
-    }
-
-    if (this.options.onUpload) {
-      await this.session.upload(
-        this.buffer.getEvents(),
-        this.buildSummary(),
-      );
-    }
+    await this.finish();
   }
 
   pause(): void {
@@ -122,17 +104,27 @@ export class EventRecorder {
     if (this.status !== 'paused') return;
 
     this.recordingStartTime = Date.now();
+    const session = this.session;
     this.setStatus('recording');
-    this.startMaxDurationTimer();
-    this.startChunkTimer();
+    if (session === this.session && this.getStatus() === 'recording') {
+      this.startMaxDurationTimer();
+      this.startChunkTimer();
+    }
   }
 
   destroy(): void {
+    if (this.destroying) return;
+    this.destroying = true;
     this.clearTimers();
     this.setStatus('stopped');
     this.buffer.clear();
     this.session.reset();
+    for (const pending of this.closing) {
+      if (pending !== this.session) pending.reset();
+    }
+    this.closing.clear();
     this.resetCounters();
+    this.destroying = false;
   }
 
   // ==================== 事件采集 ====================
@@ -158,10 +150,7 @@ export class EventRecorder {
         timestamp: Date.now(),
         data: { reason: 'buffer_full' as const },
       });
-      this.clearTimers();
-      this.session.markEnd();
-      this.setStatus('stopped');
-      this.flushUploads();
+      void this.finish();
       return;
     }
 
@@ -293,16 +282,14 @@ export class EventRecorder {
     const remaining = Math.max(0, maxDuration - this.elapsedBeforePause);
     this.maxDurationTimer = setTimeout(() => {
       if (this.status === 'recording') {
+        const session = this.session;
         this.captureEvent({
           type: 'session_end',
           timestamp: Date.now(),
           data: { reason: 'max_duration' as const },
         });
-        if (this.status as string === 'stopped') return;
-        this.clearTimers();
-        this.session.markEnd();
-        this.setStatus('stopped');
-        this.flushUploads();
+        if (session !== this.session || this.getStatus() === 'stopped') return;
+        void this.finish();
       }
     }, remaining);
   }
@@ -329,47 +316,30 @@ export class EventRecorder {
     }, interval);
   }
 
-  private flushUploads(): void {
-    const allEvents = [...this.buffer.getEvents()];
+  // Stop, duration and buffer limits all use the same incremental cursor.
+  private async finish(): Promise<void> {
+    this.clearTimers();
+    const session = this.session;
+    session.markEnd();
+    const events = [...this.buffer.getEvents()];
     const summary = this.buildSummary();
-    const snapshot = this.session.buildRecordingData(allEvents, summary);
-    const finalChunkIndex = this.session.getChunkIndex();
-    const { onUpload, onChunkUpload, chunkedUpload, onError } = this.options;
-
-    const doUpload = async () => {
-      try {
-        if (chunkedUpload?.enabled && onChunkUpload) {
-          await onChunkUpload({
-            sessionId: snapshot.sessionId,
-            chunkIndex: finalChunkIndex,
-            isFinal: true,
-            events: allEvents,
-            startTime: snapshot.startTime,
-            endTime: snapshot.endTime,
-            summary,
-            metadata: finalChunkIndex === 0 ? snapshot.metadata : undefined,
-          });
-        }
-        if (onUpload) {
-          await onUpload({
-            sigillum: true,
-            schemaVersion: SIGILLUM_SCHEMA_VERSION,
-            source: 'miniapp',
-            sdkVersion: SDK_VERSION,
-            exportedAt: Date.now(),
-            recording: snapshot,
-          });
-        }
-      } catch (error) {
-        try {
-          onError?.(error instanceof Error ? error : new Error(String(error)));
-        } catch {
-          // silent
-        }
+    this.elapsedBeforePause = summary.duration;
+    this.closing.add(session);
+    try {
+      this.onStop?.();
+      this.setStatus('stopped');
+      if (!this.closing.has(session)) return;
+      if (this.options.chunkedUpload?.enabled && this.options.onChunkUpload) {
+        await session.uploadChunk(events, summary, true);
       }
-    };
-
-    doUpload();
+      if (this.closing.has(session) && this.options.onUpload) await session.upload(events, summary);
+    } catch (error) {
+      try {
+        this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
+      } catch { /* isolate reporting */ }
+    } finally {
+      this.closing.delete(session);
+    }
   }
 
   private clearTimers(): void {

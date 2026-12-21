@@ -20,7 +20,7 @@ import type { TrackEvent, MonitoringConfig } from '../../core/types';
 import type { MiniAppEventObject, MiniAppPageInstance } from './types';
 import { extractEventTarget, extractTapPosition } from './types';
 import { resolveMonitoringConfig, type ResolvedMonitoringConfig } from '../../core/presets';
-import { ThrottleManager, ScrollDepthTracker, computeScrollDirection, detectSwipe } from './shared';
+import { observeMethod, ThrottleManager, ScrollDepthTracker, computeScrollDirection, detectSwipe } from './shared';
 
 declare const wx: any;
 declare function getCurrentPages(): any[];
@@ -51,8 +51,8 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
   private appShowCallbacks: Array<() => void> = [];
 
   private lastPagePath = '';
-  private originalPageFn: any = null;
-  private hooked = false;
+  private releasePage?: () => void;
+  private configs = new WeakSet<object>();
 
   private monitoringConfig: ResolvedMonitoringConfig;
   private lastScrollTop = 0;
@@ -91,16 +91,15 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
   };
 
   private hookPageLifecycles(): void {
-    if (this.hooked) return;
-
-    if (typeof Page !== 'function') return;
-
-    this.hooked = true;
-
+    if (this.releasePage || typeof Page !== 'function') return;
     const self = this;
-    this.originalPageFn = Page;
-
-    (globalThis as any).Page = function (config: any) {
+    this.releasePage = observeMethod(globalThis, 'Page', (_, config) => {
+      if (!config || !Object.isExtensible(config) || this.configs.has(config)) return;
+      for (const key of ['onShow', 'onHide']) {
+        const prop = Object.getOwnPropertyDescriptor(config, key);
+        if (prop && (!prop.writable || (prop.value != null && typeof prop.value !== 'function'))) return;
+      }
+      this.configs.add(config);
       const origOnShow = config.onShow;
       const origOnHide = config.onHide;
 
@@ -138,9 +137,13 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
 
         return origOnHide?.apply(this, args);
       };
+    });
+  }
 
-      return self.originalPageFn(config);
-    };
+  private releaseIfIdle(): void {
+    if (this.pageShowCallbacks.length || this.pageHideCallbacks.length || this.routeChangeCallbacks.length) return;
+    this.releasePage?.();
+    this.releasePage = undefined;
   }
 
   onPageShow(callback: (page: PageInfo) => void): Unsubscribe {
@@ -148,6 +151,7 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
     this.pageShowCallbacks.push(callback);
     return () => {
       this.pageShowCallbacks = this.pageShowCallbacks.filter(cb => cb !== callback);
+      this.releaseIfIdle();
     };
   }
 
@@ -156,6 +160,7 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
     this.pageHideCallbacks.push(callback);
     return () => {
       this.pageHideCallbacks = this.pageHideCallbacks.filter(cb => cb !== callback);
+      this.releaseIfIdle();
     };
   }
 
@@ -164,6 +169,7 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
     this.routeChangeCallbacks.push(callback);
     return () => {
       this.routeChangeCallbacks = this.routeChangeCallbacks.filter(cb => cb !== callback);
+      this.releaseIfIdle();
     };
   }
 
@@ -409,11 +415,8 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
   }
 
   destroy(): void {
-    if (this.hooked && this.originalPageFn) {
-      (globalThis as any).Page = this.originalPageFn;
-      this.originalPageFn = null;
-      this.hooked = false;
-    }
+    this.releasePage?.();
+    this.releasePage = undefined;
     this.pageShowCallbacks = [];
     this.pageHideCallbacks = [];
     this.routeChangeCallbacks = [];

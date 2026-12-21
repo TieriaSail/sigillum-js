@@ -28,7 +28,7 @@ import type {
 } from '../types';
 import type { TrackEvent, MonitoringConfig } from '../../core/types';
 import { resolveMonitoringConfig, type ResolvedMonitoringConfig } from '../../core/presets';
-import { ThrottleManager, ScrollDepthTracker, computeScrollDirection, detectSwipe } from './shared';
+import { observeMethod, ThrottleManager, ScrollDepthTracker, computeScrollDirection, detectSwipe } from './shared';
 
 declare const wx: any;
 declare const my: any;
@@ -213,11 +213,21 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
     Taro.eventCenter.on('__taroRouterChange', this.routerListenerFn);
   }
 
+  private releaseIfIdle(): void {
+    if (this.pageShowCallbacks.length || this.pageHideCallbacks.length || this.routeChangeCallbacks.length) return;
+    if (this.routerListenerFn) {
+      this.taroInstance?.eventCenter?.off?.('__taroRouterChange', this.routerListenerFn);
+      this.routerListenerAttached = false;
+      this.routerListenerFn = null;
+    }
+  }
+
   onPageShow(callback: (page: PageInfo) => void): Unsubscribe {
     this.ensureRouterListener();
     this.pageShowCallbacks.push(callback);
     return () => {
       this.pageShowCallbacks = this.pageShowCallbacks.filter(cb => cb !== callback);
+      this.releaseIfIdle();
     };
   }
 
@@ -226,6 +236,7 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
     this.pageHideCallbacks.push(callback);
     return () => {
       this.pageHideCallbacks = this.pageHideCallbacks.filter(cb => cb !== callback);
+      this.releaseIfIdle();
     };
   }
 
@@ -234,6 +245,7 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
     this.routeChangeCallbacks.push(callback);
     return () => {
       this.routeChangeCallbacks = this.routeChangeCallbacks.filter(cb => cb !== callback);
+      this.releaseIfIdle();
     };
   }
 
@@ -298,9 +310,7 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
    * monkey-patch TaroElement.prototype.dispatchEvent 以自动捕获所有用户交互。
    */
   createEventInterceptor(handler: (event: TrackEvent) => void): EventInterceptor {
-    let active = false;
-    let originalDispatch: any = null;
-    let runtime: any = null;
+    let releaseDispatch: (() => void) | undefined;
     const self = this;
 
     const filteredHandler = (event: TrackEvent) => {
@@ -314,37 +324,19 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
 
     return {
       start() {
-        active = true;
-        runtime = self.getRuntime();
-        if (!runtime?.TaroElement) return;
-
-        const proto = runtime.TaroElement.prototype;
-        if (proto.__sigillum_patched) return;
-
-        originalDispatch = proto.dispatchEvent;
-        proto.dispatchEvent = function (event: any) {
-          if (active) {
-            try {
-              const eventType = event?.type;
-              if (eventType && isUserInteraction(eventType)) {
-                self.processAutoEvent(filteredHandler, eventType, event?.mpEvent || event, this as TaroElementLike);
-              }
-            } catch {
-              // Analytics errors must never block native event dispatch
-            }
+        const proto = self.getRuntime()?.TaroElement?.prototype;
+        if (!proto || releaseDispatch) return;
+        releaseDispatch = observeMethod(proto, 'dispatchEvent', (receiver, event) => {
+          const eventType = event?.type;
+          if (eventType && isUserInteraction(eventType)) {
+            self.processAutoEvent(filteredHandler, eventType, event?.mpEvent || event, receiver as TaroElementLike);
           }
-          return originalDispatch.call(this, event);
-        };
-        proto.__sigillum_patched = true;
+        });
       },
 
       stop() {
-        active = false;
-        if (runtime?.TaroElement?.prototype && originalDispatch) {
-          runtime.TaroElement.prototype.dispatchEvent = originalDispatch;
-          delete runtime.TaroElement.prototype.__sigillum_patched;
-          originalDispatch = null;
-        }
+        releaseDispatch?.();
+        releaseDispatch = undefined;
       },
     };
   }

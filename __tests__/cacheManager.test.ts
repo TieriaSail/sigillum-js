@@ -1,3 +1,5 @@
+import { IDBFactory } from 'fake-indexeddb';
+import { SessionRecorder } from '../src/SessionRecorder';
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import 'fake-indexeddb/auto';
 import { CacheManager } from '../src/CacheManager';
@@ -34,7 +36,428 @@ describe('CacheManager', () => {
     updatedAt: updatedAt ?? startTime + 500,
   });
 
+  describe('rolling upgrades', () => {
+    let old: IDBDatabase;
+    let current: CacheManager;
+    const put = async (sessionId: string, index = 0) => {
+      const tx = old.transaction('recordings', 'readwrite');
+      tx.objectStore('recordings').put({
+        ...makeChunk(sessionId, index), id: sessionId + ':' + index, updatedAt: Date.now(),
+      });
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+    };
+    const previousKeys = () => new Promise<IDBValidKey[]>((resolve, reject) => {
+      const req = old.transaction('recordings').objectStore('recordings').getAllKeys();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+
+    beforeEach(async () => {
+      vi.stubGlobal('indexedDB', new IDBFactory());
+      old = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open('session-replay-cache', 2);
+        req.onupgradeneeded = () => {
+          const store = req.result.createObjectStore('recordings', { keyPath: 'id' });
+          store.createIndex('sessionId', 'sessionId');
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await put('previous');
+      current = new CacheManager();
+      await (current as any).dbReady;
+    });
+    afterEach(() => {
+      (current as any).disconnect();
+      old.close();
+      vi.unstubAllGlobals();
+    });
+
+    it('keeps newly cached recordings invisible to a previous reader', async () => {
+      await current.saveChunk(makeChunk('current', 0));
+      expect(await previousKeys()).toEqual(['previous:0']);
+      expect((await current.getAll()).map(row => row.sessionId).sort()).toEqual(['current', 'previous']);
+      await current.deleteSession('previous');
+      expect(await previousKeys()).toEqual([]);
+      expect(await current.getSessionChunks('current')).toHaveLength(1);
+    });
+
+    it('does not join, upload or delete a session appearing in both databases', async () => {
+      await current.saveChunk(makeChunk('overlap', 0));
+      await put('overlap', 1);
+      await current.deleteSession('previous');
+      const upload = vi.fn().mockResolvedValue({ success: true });
+      const recorder = new SessionRecorder({ cache: { enabled: true }, onUpload: upload });
+      try {
+        await (recorder as any).recoverCachedRecordings();
+        expect(upload).not.toHaveBeenCalled();
+        expect(await current.getSessionChunks('overlap')).toEqual([]);
+        await current.deleteSession('overlap');
+        expect(await previousKeys()).toEqual(['overlap:1']);
+        expect(await current.getAll()).toHaveLength(2);
+        await current.clear();
+        expect(await previousKeys()).toEqual([]);
+        expect(await current.getAll()).toEqual([]);
+      } finally { recorder.destroy(); }
+    });
+
+    it('honors the source when a chunk key exists in both databases', async () => {
+      await current.saveChunk(makeChunk('shared', 0));
+      await put('shared');
+      await current.deleteChunk('shared:0');
+      expect(await previousKeys()).toEqual(['previous:0', 'shared:0']);
+      expect(await current.getAll()).toHaveLength(3);
+      await current.deleteChunk('previous:0');
+      expect(await previousKeys()).toEqual(['shared:0']);
+    });
+
+    it.each(['append', 'replace'] as const)('preserves a previous writer’s %s during recovery', async mode => {
+      const upload = vi.fn(async () => {
+        if (mode === 'append') await put('previous', 1);
+        else {
+          const tx = old.transaction('recordings', 'readwrite');
+          tx.objectStore('recordings').put({
+            ...makeChunk('previous', 0), id: 'previous:0', updatedAt: Date.now() + 1,
+            metadata: { user: { userId: 'other' } },
+          });
+          await new Promise<void>(resolve => { tx.oncomplete = () => resolve(); });
+        }
+        return { success: true };
+      });
+      const recorder = new SessionRecorder({ cache: { enabled: true } });
+      try {
+        const store = (recorder as any).cacheManager;
+        await store.dbReady;
+        await new Promise(resolve => setTimeout(resolve, 10));
+        (recorder as any).uploadFn = upload;
+        await (recorder as any).recoverCachedRecordings();
+        expect(upload).toHaveBeenCalledOnce();
+        const rows = await current.getSessionChunks('previous');
+        if (mode === 'append') expect(rows.map(r => r.cacheChunkIndex)).toContain(1);
+        else expect(rows[0]?.metadata?.user?.userId).toBe('other');
+        const next = vi.fn().mockResolvedValue({ success: true });
+        (recorder as any).uploadFn = next;
+        if (mode === 'replace') recorder.identify('other');
+        await (recorder as any).recoverCachedRecordings();
+        await vi.waitFor(() => expect(next).toHaveBeenCalledOnce());
+        await vi.waitFor(async () => expect(await previousKeys()).toEqual([]));
+      } finally { recorder.destroy(); }
+    });
+
+    it('can still find the previous store when database enumeration is restricted', async () => {
+      vi.spyOn(indexedDB, 'databases').mockRejectedValue(new Error('unavailable'));
+      const reader = new CacheManager();
+      try {
+        expect(await reader.getSessionChunks('previous')).toHaveLength(1);
+        await reader.saveChunk(makeChunk('next', 0));
+        expect(await previousKeys()).toEqual(['previous:0']);
+      } finally { (reader as any).disconnect(); }
+    });
+
+    it('defers a combined read if the previous transaction aborts', async () => {
+      await current.saveChunk(makeChunk('newer', 0));
+      const read = IDBObjectStore.prototype.getAll;
+      let aborted = 0;
+      const spy = vi.spyOn(IDBObjectStore.prototype, 'getAll').mockImplementation(function (this: IDBObjectStore) {
+        const req = read.call(this);
+        if (this.transaction.db.name === old.name) {
+          req.addEventListener('success', () => { aborted++; this.transaction.abort(); });
+        }
+        return req;
+      });
+      try {
+        expect(await current.getSessionChunks('newer')).toEqual([]);
+        expect(aborted).toBeGreaterThan(0);
+      } finally { spy.mockRestore(); }
+      expect(await current.getSessionChunks('newer')).toHaveLength(1);
+      expect(await previousKeys()).toEqual(['previous:0']);
+    });
+  });
+
+  it('does not create an old database when enumeration is unavailable', async () => {
+    const factory = new IDBFactory();
+    vi.stubGlobal('indexedDB', factory);
+    const enumerate = factory.databases.bind(factory);
+    vi.spyOn(factory, 'databases').mockRejectedValue(new Error('unavailable'));
+    const reader = new CacheManager();
+    try {
+      await reader.saveChunk(makeChunk('new', 0));
+      expect(await reader.getSessionChunks('new')).toHaveLength(1);
+      expect((await enumerate()).map(db => db.name)).toEqual(['sigillum-js-replay-cache']);
+    } finally {
+      (reader as any).disconnect();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  describe('interrupted storage', () => {
+    it('does not expose results when a successful read subsequently aborts', async () => {
+      await cache.saveChunk(makeChunk('partial', 0));
+      const original = IDBObjectStore.prototype.getAll;
+      const read = vi.spyOn(IDBObjectStore.prototype, 'getAll').mockImplementationOnce(function (this: IDBObjectStore) {
+        const request = original.call(this);
+        request.addEventListener('success', () => this.transaction.abort());
+        return request;
+      });
+      expect(await cache.getSessionChunks('partial')).toEqual([]);
+      expect(read).toHaveBeenCalledOnce();
+      expect(await cache.getSessionChunks('partial')).toHaveLength(1);
+    });
+
+    it('aborts earlier requests if queuing a later deletion throws', async () => {
+      for (let index = 0; index < 3; index++) await cache.saveChunk(makeChunk('batch', index));
+      const original = IDBObjectStore.prototype.delete;
+      let calls = 0;
+      const remove = vi.spyOn(IDBObjectStore.prototype, 'delete').mockImplementation(function (this: IDBObjectStore, id) {
+        if (++calls === 2) throw new DOMException('interrupted', 'InvalidStateError');
+        return original.call(this, id);
+      });
+      await cache.deleteSession('batch');
+      expect(calls).toBe(2);
+      remove.mockRestore();
+      expect(await cache.getSessionChunks('batch')).toHaveLength(3);
+      await cache.deleteSession('batch');
+      expect(await cache.getSessionChunks('batch')).toHaveLength(0);
+    });
+
+    it('does not evict a sole recording chunk because of an empty ownership checkpoint', async () => {
+      const saved = Object.getOwnPropertyDescriptor(navigator, 'storage');
+      Object.defineProperty(navigator, 'storage', {
+        configurable: true, value: { estimate: async () => ({ quota: 1000, usage: 950 }) },
+      });
+      try {
+        await cache.saveChunk(makeChunk('only', 0));
+        await (cache as any).cleanupByStorageQuota();
+        expect(await cache.getSessionChunks('only')).toHaveLength(1);
+        await cache.saveChunk({
+          ...makeChunk('only', 1), events: [],
+          metadata: { user: { userId: 'first', identifiedAt: Date.now() } },
+        } as any);
+        await (cache as any).cleanupByStorageQuota();
+        expect(await cache.getSessionChunks('only')).toHaveLength(2);
+        await new Promise(resolve => setTimeout(resolve, 5));
+        await cache.saveChunk(makeChunk('latest', 0));
+        await (cache as any).cleanupByStorageQuota();
+        expect(await cache.getSessionChunks('only')).toHaveLength(0);
+        expect(await cache.getSessionChunks('latest')).toHaveLength(1);
+      } finally {
+        if (saved) Object.defineProperty(navigator, 'storage', saved);
+        else Reflect.deleteProperty(navigator, 'storage');
+      }
+    });
+  });
+
+  describe('legacy migration', () => {
+    async function insert(...rows: any[]) {
+      const tx = (cache as any).db.transaction(['recordings'], 'readwrite');
+      const store = tx.objectStore('recordings');
+      for (const row of rows) store.put(row);
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+    }
+    const legacy = (id: string) => ({
+      ...makeChunk(id, 0), id, sessionId: undefined, updatedAt: Date.now(),
+      metadata: { user: { userId: 'previous' } },
+    });
+    const suffix = ':0';
+
+    it('preserves both rows when a session already has a newer chunk', async () => {
+      await insert(legacy('shared'), {
+        ...makeChunk('shared', 0), id: 'shared' + suffix, updatedAt: Date.now(),
+        metadata: { user: { userId: 'current' } },
+      });
+      await (cache as any).migrateLegacyData();
+      const rows = await (cache as any).getAllInternal();
+      expect(rows.map((row: any) => row.metadata.user.userId).sort()).toEqual(['current', 'previous']);
+    });
+
+    it('moves nested legacy IDs without deleting either recording', async () => {
+      await insert(legacy('key'), legacy('key' + suffix));
+      const second = new CacheManager();
+      try {
+        await Promise.all([(cache as any).migrateLegacyData(), (second as any).dbReady]);
+        const rows = await (cache as any).getAllInternal();
+        expect(rows.map((row: any) => row.sessionId).sort()).toEqual(['key', 'key' + suffix]);
+      } finally { (second as any).disconnect(); }
+    });
+
+    it('keeps only the original after a delete abort, then migrates exactly once', async () => {
+      await insert(legacy('rollback'));
+      const original = IDBObjectStore.prototype.delete;
+      const injected = vi.spyOn(IDBObjectStore.prototype, 'delete').mockImplementationOnce(function (this: IDBObjectStore, key) {
+        const request = original.call(this, key);
+        request.addEventListener('success', () => this.transaction.abort());
+        return request;
+      });
+      await (cache as any).migrateLegacyData();
+      expect(injected).toHaveBeenCalledOnce();
+      expect((await (cache as any).getAllInternal()).map((row: any) => row.id)).toEqual(['rollback']);
+      await (cache as any).migrateLegacyData();
+      expect((await (cache as any).getAllInternal()).map((row: any) => row.id)).toEqual(['rollback' + suffix]);
+    });
+
+    it('rejects a new chunk write targeting a different legacy recording', async () => {
+      await insert(legacy('protected' + suffix));
+      await expect(cache.saveChunk(makeChunk('protected', 0))).rejects.toThrow();
+      const rows = await (cache as any).getAllInternal();
+      expect(rows).toHaveLength(1);
+      expect(rows[0].metadata.user.userId).toBe('previous');
+    });
+  });
+
+  it('preserves a previous owner’s recording when an external session ID is reused', async () => {
+    const owned = { ...makeChunk('shared', 0), metadata: { user: { userId: 'first' } } };
+    await cache.saveChunk(owned as any);
+    const send = vi.fn().mockResolvedValue({ success: true });
+    const recorder = new SessionRecorder({ cache: { enabled: true }, onUpload: send });
+    try {
+      recorder.identify('second');
+      recorder.setSessionId('shared');
+      recorder.start();
+      expect(recorder.getStatus()).toBe('recording');
+      (recorder as any).saveToCache();
+      await (recorder as any).cacheWrite;
+      await recorder.stop();
+      const rows = await cache.getSessionChunks('shared');
+      expect(rows).toHaveLength(1);
+      expect(rows[0].metadata?.user?.userId).toBe('first');
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0][0].metadata.user.userId).toBe('second');
+    } finally {
+      recorder.destroy();
+    }
+  });
+
+  it('closes on database version changes without confirming further writes', async () => {
+    const recorder = new SessionRecorder({ cache: { enabled: true } });
+    const store = (recorder as any).cacheManager;
+    try {
+      expect(await store.dbReady).toBe(true);
+      const db = store.db;
+      const close = vi.spyOn(db, 'close');
+      db.dispatchEvent(new IDBVersionChangeEvent('versionchange', { oldVersion: 2, newVersion: 3 }));
+      expect(close).toHaveBeenCalledOnce();
+      await expect(store.saveChunk(makeChunk('late', 0))).rejects.toThrow('unavailable');
+    } finally {
+      recorder.destroy();
+    }
+  });
+
+  it.each(['opening', 'ready'])('releases an IndexedDB connection on recorder destruction while %s', async phase => {
+    const recorder = new SessionRecorder({ cache: { enabled: true } });
+    const current = (recorder as any).cacheManager;
+    const close = vi.spyOn(IDBDatabase.prototype, 'close');
+    if (phase === 'ready') await current.dbReady;
+    recorder.destroy();
+    await current.dbReady;
+    await new Promise(ok => setTimeout(ok, 0));
+    expect(close).toHaveBeenCalledOnce();
+    expect(current.db).toBeNull();
+  });
+
+  it('settles a blocked open and closes a late success', async () => {
+    const req = {} as any;
+    vi.spyOn(indexedDB, 'open').mockReturnValueOnce(req);
+    const manager = new CacheManager();
+    req.onblocked?.();
+    const state = await Promise.race([
+      (manager as any).dbReady,
+      new Promise(ok => setTimeout(() => ok('timeout'), 50)),
+    ]);
+    const close = vi.fn();
+    req.result = { close };
+    req.onsuccess();
+    expect(state).toBe(false);
+    expect(close).toHaveBeenCalledOnce();
+    expect((manager as any).db).toBeNull();
+  });
+
+  it('does not delete another session by treating a chunk key as a legacy id', async () => {
+    await cache.saveChunk(makeChunk('other', 0));
+    const [chunk] = await cache.getSessionChunks('other');
+    await cache.delete(chunk.id);
+    expect(await cache.getSessionChunks('other')).toHaveLength(1);
+  });
+
+  it.each(['cleanup', 'quota', 'getAll'])('protects an active session from %s eviction', async mode => {
+    const recorder = new SessionRecorder({ cache: { enabled: false } });
+    (recorder as any).cacheManager = cache;
+    const previous = Object.getOwnPropertyDescriptor(navigator, 'storage');
+    try {
+      recorder.start();
+      const id = recorder.getSessionId();
+      await cache.saveChunk(makeChunk(id, 0));
+      await cache.saveChunk(makeChunk(id, 1));
+      recorder.pause();
+      if (mode === 'quota') {
+        Object.defineProperty(navigator, 'storage', {
+          configurable: true, value: { estimate: async () => ({ quota: 1000, usage: 950 }) },
+        });
+        await (cache as any).cleanupByStorageQuota();
+      } else if (mode === 'getAll') {
+        (cache as any).maxAge = -1;
+        expect(await cache.getAll()).toEqual([]);
+      } else {
+        (cache as any).maxItems = 0;
+        await (cache as any).cleanup();
+      }
+      expect(await cache.getSessionChunks(id)).toHaveLength(2);
+      recorder.destroy();
+      await (cache as any).cleanup();
+      expect(await cache.getSessionChunks(id)).toHaveLength(0);
+    } finally {
+      recorder.destroy();
+      if (previous) Object.defineProperty(navigator, 'storage', previous);
+      else Reflect.deleteProperty(navigator, 'storage');
+    }
+  });
+
+
   describe('saveChunk & getSessionChunks', () => {
+    it.each(['deleteSession', 'clear'] as const)('settles %s on abort and keeps the entire session for retry', async op => {
+      await cache.saveChunk(makeChunk('cancelled', 0));
+      await cache.saveChunk(makeChunk('cancelled', 1));
+      const method = op === 'clear' ? 'clear' : 'delete';
+      const original = IDBObjectStore.prototype[method];
+      const injected = vi.spyOn(IDBObjectStore.prototype, method).mockImplementationOnce(
+        function (this: IDBObjectStore, ...args: unknown[]) {
+          const request = Reflect.apply(original, this, args);
+          request.addEventListener('success', () => this.transaction.abort());
+          return request;
+        },
+      );
+      const outcome = await Promise.race([
+        (op === 'clear' ? cache.clear() : cache.deleteSession('cancelled')).then(() => 'done'),
+        new Promise(resolve => setTimeout(() => resolve('pending'), 500)),
+      ]);
+      expect(injected).toHaveBeenCalled();
+      expect(outcome).toBe('done');
+      expect(await cache.getSessionChunks('cancelled')).toHaveLength(2);
+      await cache.deleteSession('cancelled');
+      expect(await cache.getSessionChunks('cancelled')).toEqual([]);
+    });
+
+    it('settles a write if the transaction aborts after a successful put', async () => {
+      const put = IDBObjectStore.prototype.put;
+      const injected = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementationOnce(function (this: IDBObjectStore, data) {
+        const request = put.call(this, data);
+        request.addEventListener('success', () => this.transaction.abort());
+        return request;
+      });
+      const outcome = await Promise.race([
+        cache.saveChunk(makeChunk('cancelled', 0)).then(() => 'success', () => 'failed'),
+        new Promise(resolve => setTimeout(() => resolve('pending'), 500)),
+      ]);
+      expect(injected).toHaveBeenCalledOnce();
+      expect(outcome).toBe('failed');
+      expect(await cache.getSessionChunks('cancelled')).toEqual([]);
+    });
+
     it('应保存并读取增量 chunk', async () => {
       await cache.saveChunk(makeChunk('session-1', 0));
 

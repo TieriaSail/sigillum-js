@@ -17,6 +17,97 @@ describe('EventRecorder', () => {
     recorder = new EventRecorder(options);
   });
 
+  it.each(['in flight', 'backoff', 'restart'])('guards late uploads after %s', async phase => {
+    let finish!: () => void;
+    const chunk = vi.fn().mockResolvedValue({ success: true }).mockImplementationOnce(
+      () => new Promise(resolve => { finish = () => resolve({ success: false, shouldRetry: true }); }),
+    );
+    const full = vi.fn().mockResolvedValue({ success: true });
+    recorder = new EventRecorder({
+      ...options, onUpload: full, onChunkUpload: chunk,
+      chunkedUpload: { enabled: true, interval: 60000 },
+    });
+    recorder.start('wechat');
+    const closing = recorder.stop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(chunk).toHaveBeenCalledOnce();
+    const id = chunk.mock.calls[0][0].sessionId;
+    if (phase === 'backoff') {
+      finish();
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    if (phase === 'restart') recorder.start('wechat');
+    else recorder.destroy();
+    if (phase !== 'backoff') finish();
+    await vi.advanceTimersByTimeAsync(1200);
+    await closing;
+    expect(full.mock.calls.map(([data]) => data.recording.sessionId))
+      .toEqual(phase === 'restart' ? [id] : []);
+    expect(chunk).toHaveBeenCalledTimes(phase === 'restart' ? 2 : 1);
+  });
+
+  it('does not restart inside a destroy callback or leave a new timer behind', () => {
+    recorder = new EventRecorder({
+      ...options, onStatusChange(next) { if (next === 'stopped') recorder.start('wechat'); },
+    });
+    const timers = vi.getTimerCount();
+    recorder.start('wechat');
+    recorder.destroy();
+    expect(recorder.getStatus()).toBe('stopped');
+    expect(vi.getTimerCount()).toBe(timers);
+  });
+
+  it('closes only the remaining range on buffer overflow after a successful upload', async () => {
+    const send = vi.fn().mockResolvedValue({ success: true });
+    recorder = new EventRecorder({
+      ...options, maxEvents: 2, onChunkUpload: send,
+      chunkedUpload: { enabled: true, interval: 1000 },
+    });
+    recorder.start('wechat');
+    await vi.advanceTimersByTimeAsync(1000);
+    recorder.captureEvent({ type: 'tap', timestamp: Date.now(), data: {} });
+    recorder.captureEvent({ type: 'tap', timestamp: Date.now(), data: {} });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(recorder.getStatus()).toBe('stopped');
+    expect(send.mock.calls.map(([chunk]) => [
+      chunk.chunkIndex, chunk.isFinal, chunk.events.map((e: TrackEvent) => e.type),
+    ])).toEqual([[0, false, ['session_start']], [1, true, ['tap', 'session_end']]]);
+    expect(send.mock.calls[1][0].events[1].data.reason).toBe('buffer_full');
+  });
+
+  it('does not start timers after a status callback has already stopped the session', async () => {
+    recorder = new EventRecorder({
+      ...options, chunkedUpload: { enabled: true, interval: 1000 },
+      onChunkUpload: async () => ({ success: true }),
+      onStatusChange(next) { if (next === 'recording') void recorder.stop(); },
+    });
+    const before = vi.getTimerCount();
+    recorder.start('wechat');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recorder.getStatus()).toBe('stopped');
+    expect(vi.getTimerCount()).toBe(before);
+  });
+
+  it('keeps the original recording and payload intact when a full upload is retried', async () => {
+    const sent: string[] = [];
+    recorder = new EventRecorder({
+      ...options,
+      onUpload: async data => {
+        sent.push(JSON.stringify(data));
+        data.recording.events.length = 0;
+        if (sent.length === 1) throw new Error('lost reply');
+        return { success: true };
+      },
+    });
+    recorder.start('wechat');
+    const stop = recorder.stop();
+    await vi.advanceTimersByTimeAsync(1000);
+    await stop;
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toBe(sent[0]);
+    expect(recorder.getEventCount()).toBe(2);
+  });
+
   afterEach(() => {
     recorder.destroy();
     vi.useRealTimers();
