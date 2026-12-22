@@ -14,6 +14,8 @@
   <a href="./README.md">English</a> | <b>中文</b>
 </p>
 
+> **3.x 开发中，尚未发布。** 现有 2.x 用法继续保留。参见[可选观察 API 与可运行示例](#observation)。
+
 ---
 
 > [!IMPORTANT]
@@ -264,6 +266,8 @@ recorder.pause();
 recorder.clearRecording();
 ```
 
+**3.x 录制内核**　`SessionRecorder` 继续提供 2.x 的 Web 调用方式，内部独立管理生命周期、身份、上传、写入与恢复。每次新录制使用独立队列和缓存写入进度。过期回调不能推进新队列。使用包的公开入口即可，无需直接导入内部模块。
+
 **Web 录制与账号切换**
 
 - 共用同一 rrweb `record` 函数时，一次只能有一个 Web 录制器工作。其他实例调用 `start()` 或 `resume()` 时会保持原状态，并通过 `onError` 报告冲突。请在当前实例暂停、停止或销毁后显式重试。不要同时直接调用 rrweb 录制。更换账号时，请先停止或销毁旧录制器。
@@ -448,3 +452,46 @@ v2.0 为小程序环境（rrweb 无法工作）提供语义化用户行为追踪
 ---
 
 > 本项目使用 AI 辅助开发。
+
+<a id="observation"></a>
+
+## 可选观察入口（3.0.0-beta.1）
+
+`sigillum-js/observation` 可独立使用。`readRecording(value, mapping?)` 读取兼容的历史数据和 v1、v2 信封。先检查 source 和 reason。`readLegacyChunks(rows)` 只读导入单个已获授权、从起点连续的 Web 缓存会话，不扫描或删除缓存。严格读取器拒绝未知引擎、缺段和有歧义的数字事件。
+
+在 3.x 源码根目录安装依赖后运行 `npm run example:observation`。它会构建本库并执行 `examples/observation.mjs`，只用本地模拟数据。`npm run verify` 还会从打包文件读取两种语言的示例，分别按 ESM 和 CommonJS 编译并执行。
+
+**从 2.x 接入。** 旧的 `detectRecordingSource` 和 `detectRecordingSourceWithReason` 仅按首事件推测来源。`ReplayRouter` 继续支持裸数据和 v1，自定义打包的 v1 Web 录像仍需配置原 `unpackFn`。Web 字段映射不处理动作数据。要拒绝有歧义的裸数据，先调用 `readRecording`，遇到 `source === null` 时停止并检查 `reason`。v2 信封始终严格校验。动作段的 sessionId 必须是 1–128 位字母、数字、点、下划线、冒号或连字符。读取后只保留会话标识、动作类型与时间，重新计算时间范围，丢弃额外元数据。SDK 3.x 与录像协议版本独立。可运行示例覆盖旧缓存导入、动作段持久化、重试与删除。下方 Web 代码在已获授权且文档加载完成后执行，调用方提供存储、撤权信号和唯一 ID。
+
+<!-- observation-example -->
+```ts
+import { SessionRecorder } from 'sigillum-js'
+import { createStructureArchive, type SegmentStorage } from 'sigillum-js/observation'
+
+export async function capture(storage: SegmentStorage, signal: AbortSignal, recordingId: string) {
+  const recorder = new SessionRecorder({
+    webAccess: { mode: 'local', dom: true, export: true, signal }
+  })
+  const archive = createStructureArchive({
+    scope: 'demo', identityEpoch: 1, policyVersion: 'p1', recordingId,
+    persist: true, signal, storage
+  })
+  recorder.start()
+  await recorder.stop()
+  const saved = archive.save(recorder.exportRecording())
+  return { saved, archive, recorder }
+}
+```
+
+仅 Web 直接实例支持 webAccess。省略选项沿用旧行为，禁止读取 DOM 时传 `{ mode: 'off' }`。本地模式允许 rrweb 读取 DOM，只在内存保留受限尺寸和结构，关闭旧缓存和上传，不提供连续画面。导出与一次性持久化分别授权。两个实例共用同一个撤权信号，撤权会清理实例并尝试写入本地删除标记。检查 `archive.erase()` 的返回值，失败后重试。应用已取走的副本需自行清理。
+
+动作段通过 ActionJournal 显式传 scope、identityEpoch、policyVersion、sessionId、唯一 recordingId、可选 link 和 signal、storage、sha256 以及 actions、persist、send 三项许可。sha256 对 UTF-8 原串计算小写十六进制摘要。`seal(() => events)` 仅投影允许的动作类型与时间。`flush(send)` 按作用域、代次、录制 ID、段号、摘要匹配 v1 持久回执。默认单次超时 30 秒，远端仍可能收到，重试复用原字节。`close()` 停止接收，`dispose()` 释放本地实例，`erase()` 写入删除标记。删除后不得重用录制 ID。
+
+存储端口需支持持久化条件替换。`createMiniAppStorage(api)` 仅适用于同一运行环境的同步单写入方。多写入方须由宿主串行化。丢失存储后分配新 ID。此入口不启用微信视觉录制和播放。
+
+### 恢复旧录像与隔离本地存储
+
+- 仅将已确认归属、未撤权的单个 Web 会话交给 `readLegacyChunks`。传入原始缓存行，保留 `recoveryGuard`。读取器按段号排序，允许同一标记下因暂停而前移的起始时间，保留原始事件时间。没有标记的旧行需要相同起点。复合键、录制标记或用户标识冲突时返回 `source: null`。调用方仍需核验当前访问权限与删除状态。
+- `readRecording` 支持带 rrweb 2 资源事件的 Web 录像。单独的资源事件不足以判断来源。完整的 v2 Web 和动作流均从第 0 段、序号 0 开始，每个先前段至少有一条事件。动作段每段 1–200 个动作。读取单段只能检查偏移是否合法，缺段对账仍需完整清单。
+- Web 受限模式下，暂停或停止时发生撤权或底层清理异常，实例会清空并终止。请重新获得授权后创建新实例。
+- 动作队列和结构快照在存储键与内容中同时核对作用域、账号代次及录制 ID。发现删除标记的实例不会再次读取恢复的旧副本。数据丢失或归属不明时换用全新的录制 ID。先前 3.x 开发快照中缺少归属字段的记录会留在原处，禁止自动读取、补发和删除。由宿主核实归属后单独处理。2.x 缓存继续使用原格式。

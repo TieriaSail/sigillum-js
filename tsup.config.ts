@@ -5,6 +5,7 @@ export default defineConfig({
   define: { __SIGILLUM_VERSION__: JSON.stringify(version) },
   entry: {
     index: 'src/index.ts',
+    observation: 'src/observation/index.ts',
     react: 'src/react.ts',
     vue: 'src/vue.ts',
     'ui/index': 'src/ui/index.ts',

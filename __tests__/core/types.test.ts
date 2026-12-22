@@ -297,3 +297,11 @@ describe('SigillumRecording 统一协议', () => {
     });
   });
 });
+
+it('keeps legacy first-event inference separate from the strict reader', () => {
+  for (const [type, source] of [[3, 'web'], ['custom-vendor', 'miniapp']] as const) {
+    const value = { events: [{ type, timestamp: 1, data: {} }] };
+    expect(detectRecordingSource(value)).toBe(source);
+    expect(detectRecordingSourceWithReason(value)).toEqual({ source });
+  }
+});

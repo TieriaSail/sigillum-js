@@ -1,0 +1,66 @@
+// Run from the source checkout with npm run example:observation.
+// 在源码目录运行 npm run example:observation。存储和接收端均为本地模拟。
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { detectRecordingSource } from 'sigillum-js';
+import { ActionJournal, createMiniAppStorage, readLegacyChunks, readRecording } from 'sigillum-js/observation';
+
+// A 2.x hint can classify a partial stream. Check the strict result before playback.
+const partial = { events: [{ type: 3, timestamp: 1, data: {} }] };
+assert.equal(detectRecordingSource(partial), 'web');
+assert.equal(readRecording(partial).source, null);
+const row = { sessionId: 'old', cacheChunkIndex: 0, startTime: 0, updatedAt: 2,
+  events: [{ type: 4, timestamp: 1, data: { href: 'about:blank' } }] };
+assert.equal(readLegacyChunks([row]).source, 'web');
+// Preserve the recorder's guard on both sides of a pause. Synthetic data only.
+const guard = { sessionId: 'old', token: 'a'.repeat(32) };
+const first = { ...row, recoveryGuard: guard };
+const last = { ...first, cacheChunkIndex: 1, startTime: 10, updatedAt: 13,
+  events: [{ type: 3, timestamp: 12, data: {} }] };
+const recovered = readLegacyChunks([last, first]);
+assert.equal(recovered.source, 'web');
+assert.deepEqual(recovered.recording.events, [...first.events, ...last.events]);
+const other = { ...last, recoveryGuard: { ...guard, token: 'b'.repeat(32) } };
+assert.equal(readLegacyChunks([first, other]).source, null);
+
+// Single-writer test adapter. Real storage must persist across restarts.
+const entries = new Map();
+const storage = createMiniAppStorage({
+  getStorageSync: key => entries.get(key) ?? '',
+  setStorageSync: (key, value) => { entries.set(key, value); },
+  getStorageInfoSync: () => ({ keys: [...entries.keys()] }),
+});
+const consent = new AbortController();
+const options = {
+  scope: 'demo', identityEpoch: 1, sessionId: 's1', recordingId: 'rec1',
+  policyVersion: 'p1', actions: true, persist: true, send: true, signal: consent.signal,
+  storage, sha256: bytes => createHash('sha256').update(bytes).digest('hex'),
+};
+const journal = new ActionJournal(options);
+assert.ok(journal.seal(() => [{ type: 'tap', timestamp: 1700000000000, data: { text: 'OMIT_ME' } }]));
+assert.ok(journal.close());
+let pending;
+assert.equal(await journal.flush(async segment => {
+  pending = segment;
+  return { status: 'accepted' }; // Incomplete receipt, keep the same bytes.
+}), false);
+assert.equal(pending.bytes.includes('OMIT_ME'), false);
+assert.equal(readRecording(JSON.parse(pending.bytes)).schemaVersion, 2);
+journal.dispose();
+
+const resumed = new ActionJournal(options);
+try {
+  assert.ok(await resumed.flush(async segment => {
+    assert.deepEqual(segment, pending);
+    // Simulated receiver. Only acknowledge durable writes in production.
+    return { version: 1, scope: options.scope, identityEpoch: options.identityEpoch,
+      recordingId: options.recordingId, index: segment.index,
+      sha256: segment.sha256, status: 'duplicate', durable: true };
+  }));
+  consent.abort();
+  assert.ok(resumed.erase());
+  assert.equal(resumed.seal(() => []), false);
+  console.log('Sigillum OK · legacy cache, strict read, projection, retry and local erasure');
+} finally {
+  resumed.dispose();
+}

@@ -1,0 +1,29 @@
+{
+  "package": "@arms/miniapp-replay",
+  "version": "0.1.0",
+  "license": "MIT",
+  "registryGitHead": "3dcfa13241f758425e64a57aceb5d809903958fb",
+  "verifiedSourceRepository": null,
+  "url": "https://registry.npmjs.org/@arms/miniapp-replay/-/miniapp-replay-0.1.0.tgz",
+  "integrity": "sha512-Jw+WPYTd4cADZ4fCPvtW1HFiMFs6QGyF+LEc9Jfa0R34WRwjxzw5x5fZY0qFkZxlvXAOOZ6m1OarEJlsVWEsAQ==",
+  "sha256": "7a2487fec95279bb6965441af3ee9b417997b1df514168bdc7106fe43e5d972c",
+  "filesSHA256": {
+    "package/LICENSE": "76c4b4d332b5a0c1944fadb4a645685dfee4dc44575783dccc1fff644bb3672c",
+    "package/dist/player/replay-player.css": "d7c6dfabfa9a7cff8818e513203cecc1884c147f768051ccf3e7efc51b934d69",
+    "package/dist/compiler/cli.js": "f3b53dd8ba4c45062f228a133fe5178b2caf6710c272be20f8de21370e08046c",
+    "package/dist/compiler/index.js": "cc57b613e0bf6bba28b164bc0119661a8dae95cfaf31d22115eec6a7226bda8e",
+    "package/dist/protocol/index.js": "cc5985508016416b3fbfbef8b9de819734a0ec9bc6a9650600fe860aebd2298b",
+    "package/dist/recorder/index.js": "e64ab80e6da28aa8915e99450c2bbb4b943d94754e59e417ac001a0769deac2d",
+    "package/dist/player/replay-player.js": "01d61291c2404d0184c99c35735ab8736642febbf83995ae2e43738ca78d8d02",
+    "package/package.json": "b7addbb9210a29610fa12534897b2d5bf5f149a5b6580908fe018ba6e81d0276",
+    "package/CHANGELOG.md": "0e70af5360cb65cef57441115d767d663850cc551c6f274ad8008990a949b990",
+    "package/README.md": "10ae5aa81ea939e644890e0c1765bf17b4c281b91ee0e3514922f009e2ccefa4",
+    "package/THIRD-PARTY-NOTICES.md": "df54aac51c7dd137983b0e6e532c035c81eeaa66773b431bfb398779a4bfb153",
+    "package/dist/player/index.mjs": "977464122c0c75c92244235142683d63d83ba27709ad899fd7a39f44a1e0b3f5",
+    "package/dist/player/index.d.mts": "3da4d0108febd804e5d670cbf5709a33694a1961612455948b259af4ff282d75",
+    "package/dist/compiler/index.d.ts": "742fd7faa80536cb227da16cbd3472d3f542f42ede215accea26050283c10319",
+    "package/dist/player/index.d.ts": "3da4d0108febd804e5d670cbf5709a33694a1961612455948b259af4ff282d75",
+    "package/dist/protocol/index.d.ts": "67047b5009c2fabfa3e20246ce33d9205eb0b5df01f059632f61a8c0d96a33e0",
+    "package/dist/recorder/index.d.ts": "768c7834757d6f9df32a72b148d9f834aed80d27463416c9d6a82844b09b058b"
+  }
+}

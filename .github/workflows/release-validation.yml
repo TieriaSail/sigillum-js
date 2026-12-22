@@ -21,6 +21,10 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
+      - name: Reproduce the isolated WeChat compiler against the pinned archive
+        run: |
+          curl --fail --silent --show-error --max-time 60 --retry 2 -o "$RUNNER_TEMP/arms.tgz" https://registry.npmjs.org/@arms/miniapp-replay/-/miniapp-replay-0.1.0.tgz
+          node scripts/wechat/check.mjs "$RUNNER_TEMP/arms.tgz"
       - run: npm run verify
       - id: hash
         run: echo "sha256=$(sha256sum .release-candidate/package.tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

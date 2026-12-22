@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, dev, v2-dev]
+    branches: [main, dev, v2-dev, codex/v3-integration]
   pull_request:
-    branches: [main, dev, v2-dev]
+    branches: [main, dev, v2-dev, codex/v3-integration]
 
 permissions:
   contents: read

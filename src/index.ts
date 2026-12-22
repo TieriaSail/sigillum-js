@@ -25,6 +25,8 @@
  * ```
  */
 
+export type { WebAccess } from './webAccess';
+
 // ==================== 核心 ====================
 export {
   SessionRecorder,

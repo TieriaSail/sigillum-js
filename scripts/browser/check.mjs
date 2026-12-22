@@ -128,6 +128,44 @@ try {
         passed.push(scenario);
         continue;
       }
+      if (scenario === 'local-structure') {
+        const result = await page.evaluate(async () => {
+          const { SessionRecorder } = await import('/sdk.js');
+          const marker = 'PRIVATE-SAMPLE';
+          const button = document.querySelector('button');
+          button.textContent = marker;
+          button.dataset.sample = marker;
+          document.title = marker;
+          const original = history.pushState;
+          const off = new SessionRecorder({ webAccess: { mode: 'off' } });
+          off.start();
+          if (off.getStatus() !== 'idle') throw Error('Disabled recorder started');
+          off.destroy();
+          const controller = new AbortController();
+          let calls = 0;
+          const local = new SessionRecorder({
+            webAccess: { mode: 'local', dom: true, export: true, signal: controller.signal },
+            onUpload: async () => { calls++; return { success: true }; },
+            onEventEmit: () => { calls++; },
+          });
+          local.start();
+          if (local.getStatus() !== 'recording' || original !== history.pushState) throw Error('Invalid local mode');
+          button.click();
+          await local.stop();
+          const snapshot = local.exportRecording();
+          const retained = snapshot?.recording.events.some(e => e.type === 2) === true;
+          if (!retained || JSON.stringify(snapshot).includes(marker)) throw Error('Bad local projection');
+          local.start();
+          controller.abort();
+          button.click();
+          local.start();
+          return [calls, local.getEventCount(), local.getStatus(), local.exportRecording(), original === history.pushState];
+        });
+        assert.deepEqual(result, [0, 0, 'idle', null, true]);
+        assert.deepEqual(errors, []);
+        passed.push(scenario);
+        continue;
+      }
       if (scenario === 'two-tab-cache') {
         const other = await context.newPage();
         other.on('pageerror', error => errors.push(error.message));
@@ -231,12 +269,11 @@ try {
           if (scenario === 'retry' && sent.length === 1) throw new Error('lost reply');
           return {success: true};
         };
-        const v2 = version.startsWith('2.');
-        if (v2 && mod.SDK_VERSION !== version) throw new Error('wrong runtime version');
+        if (mod.SDK_VERSION !== version) throw new Error('wrong runtime version');
         const recorder = new mod.SessionRecorder({
           cache: {enabled: false}, maxRetries: 1,
           chunkedUpload: {enabled: true, interval: 60000},
-          ...(v2 ? {onUpload: upload} : {onChunkUpload: upload}),
+          onUpload: upload,
         });
         recorder.start();
         if (recorder.getStatus() !== 'recording') throw new Error('not recording');

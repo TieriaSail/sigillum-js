@@ -125,6 +125,8 @@ export interface RecordingSummary {
 
 /** 原始录制数据（内部使用） */
 export interface RawRecordingData {
+  /** Present for restricted structural snapshots. No continuous replay or page content. */
+  captureMode?: 'structure';
   /** 会话 ID */
   sessionId: string;
   /** 录制事件列表 */

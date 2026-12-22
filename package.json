@@ -1,6 +1,6 @@
 {
   "name": "sigillum-js",
-  "version": "2.1.0-beta.6",
+  "version": "3.0.0-beta.1",
   "description": "Session recording for web and mini programs. Record user behavior, replay it, debug faster.",
   "keywords": [
     "session-replay",
@@ -36,6 +36,11 @@
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
+    "./observation": {
+      "types": "./dist/observation.d.ts",
+      "import": "./dist/observation.js",
+      "require": "./dist/observation.cjs"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
@@ -80,13 +85,14 @@
   ],
   "homepage": "https://github.com/TieriaSail/sigillum-js#readme",
   "scripts": {
+    "example:observation": "npm run build && node examples/observation.mjs",
     "build": "tsup",
     "dev": "tsup --watch",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.tests.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "verify": "npm run typecheck && npm run build && npm test && node scripts/candidate.mjs create && node scripts/consume.mjs && node scripts/barriers.mjs",
+    "verify": "node scripts/check-contracts.mjs && node scripts/check-release-policy.mjs && npm run typecheck && npm run build && npm test && node scripts/candidate.mjs create && node scripts/consume.mjs && node scripts/barriers.mjs && node scripts/check-observation-examples.mjs",
     "prepublishOnly": "node -e \"throw new Error('Publish only a verified package.tgz')\""
   },
   "dependencies": {

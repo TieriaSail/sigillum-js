@@ -23,6 +23,15 @@ import {
 } from '../src/vue';
 import { SessionRecorder } from '../src/SessionRecorder';
 
+// Vue's injection key determines the result type. Preserve that generic
+// signature while the spy records the key used by the integration.
+function injection(read: (key: symbol) => unknown) {
+  return <T>(key: symbol, fallback?: T): T | undefined => {
+    const value = read(key);
+    return value === undefined ? fallback : value as T;
+  };
+}
+
 describe('Vue 集成', () => {
   const defaultOptions = {
     onUpload: vi.fn().mockResolvedValue({ success: true }),
@@ -175,7 +184,7 @@ describe('Vue 集成', () => {
         return undefined;
       });
 
-      const result = useSessionRecorder(mockInject);
+      const result = useSessionRecorder(injection(mockInject));
       expect(result).toBe(recorder);
       expect(mockInject).toHaveBeenCalledWith(SIGILLUM_RECORDER_KEY);
     });
@@ -184,14 +193,14 @@ describe('Vue 集成', () => {
       const recorder = getRecorder(defaultOptions);
       const mockInject = vi.fn(() => undefined);
 
-      const result = useSessionRecorder(mockInject);
+      const result = useSessionRecorder(injection(mockInject));
       expect(result).toBe(recorder);
     });
 
     it('未初始化且 inject 为空时返回 null', () => {
       const mockInject = vi.fn(() => undefined);
 
-      const result = useSessionRecorder(mockInject);
+      const result = useSessionRecorder(injection(mockInject));
       expect(result).toBeNull();
     });
 
@@ -206,7 +215,7 @@ describe('Vue 集成', () => {
         return undefined;
       });
 
-      const result = useSessionRecorder(mockInject);
+      const result = useSessionRecorder(injection(mockInject));
       expect(result).toBe(localRecorder);
       expect(result).not.toBe(globalRecorder);
     });
@@ -224,7 +233,7 @@ describe('Vue 集成', () => {
       });
       const mockOnUnmounted = vi.fn();
 
-      const result = useAutoRecord(mockInject, mockOnUnmounted);
+      const result = useAutoRecord(injection(mockInject), mockOnUnmounted);
 
       expect(recorder.getStatus()).toBe('recording');
       expect(result.status).toBe('recording');
@@ -238,7 +247,7 @@ describe('Vue 集成', () => {
       });
       const mockOnUnmounted = vi.fn();
 
-      const result = useAutoRecord(mockInject, mockOnUnmounted);
+      const result = useAutoRecord(injection(mockInject), mockOnUnmounted);
 
       expect(typeof result.sessionId).toBe('string');
       expect(result.sessionId.length).toBeGreaterThan(0);
@@ -252,7 +261,7 @@ describe('Vue 集成', () => {
       });
       const mockOnUnmounted = vi.fn();
 
-      useAutoRecord(mockInject, mockOnUnmounted);
+      useAutoRecord(injection(mockInject), mockOnUnmounted);
 
       expect(mockOnUnmounted).toHaveBeenCalledTimes(1);
       expect(typeof mockOnUnmounted.mock.calls[0][0]).toBe('function');
@@ -266,7 +275,7 @@ describe('Vue 集成', () => {
       });
       const mockOnUnmounted = vi.fn();
 
-      useAutoRecord(mockInject, mockOnUnmounted);
+      useAutoRecord(injection(mockInject), mockOnUnmounted);
       expect(recorder.getStatus()).toBe('recording');
 
       // 模拟组件卸载
@@ -285,7 +294,7 @@ describe('Vue 集成', () => {
       });
       const mockOnUnmounted = vi.fn();
 
-      const result = useAutoRecord(mockInject, mockOnUnmounted);
+      const result = useAutoRecord(injection(mockInject), mockOnUnmounted);
 
       // recorder 正在录制，addTag 应该有效
       result.addTag('test-tag', { foo: 'bar' });
@@ -298,7 +307,7 @@ describe('Vue 集成', () => {
       const mockInject = vi.fn(() => undefined);
       const mockOnUnmounted = vi.fn();
 
-      const result = useAutoRecord(mockInject, mockOnUnmounted, defaultOptions);
+      const result = useAutoRecord(injection(mockInject), mockOnUnmounted, defaultOptions);
 
       expect(result.recorder).toBeInstanceOf(SessionRecorder);
       expect(result.status).toBe('recording');
@@ -315,7 +324,7 @@ describe('Vue 集成', () => {
       const mockOnUnmounted = vi.fn();
 
       // useAutoRecord 检查 status !== 'idle' 时不会再次 start
-      useAutoRecord(mockInject, mockOnUnmounted);
+      useAutoRecord(injection(mockInject), mockOnUnmounted);
 
       expect(recorder.getStatus()).toBe('recording');
     });
@@ -324,7 +333,7 @@ describe('Vue 集成', () => {
       const mockInject = vi.fn(() => undefined);
       const mockOnUnmounted = vi.fn();
 
-      const result = useAutoRecord(mockInject, mockOnUnmounted);
+      const result = useAutoRecord(injection(mockInject), mockOnUnmounted);
 
       expect(result.recorder).toBeNull();
       expect(result.status).toBe('idle');
@@ -359,7 +368,7 @@ describe('Vue 集成', () => {
 
       // 3. 在组件中使用 useSessionRecorder
       const mockInject = vi.fn((key: symbol) => provides.get(key));
-      const recorder = useSessionRecorder(mockInject);
+      const recorder = useSessionRecorder(injection(mockInject));
 
       expect(recorder).toBeInstanceOf(SessionRecorder);
       expect(recorder!.getStatus()).toBe('idle');
@@ -394,7 +403,7 @@ describe('Vue 集成', () => {
       const mockInject = vi.fn((key: symbol) => provides.get(key));
       const mockOnUnmounted = vi.fn();
 
-      const { status, sessionId, addTag } = useAutoRecord(mockInject, mockOnUnmounted);
+      const { status, sessionId, addTag } = useAutoRecord(injection(mockInject), mockOnUnmounted);
 
       // 已经在录制中（plugin autoStart 了）
       expect(status).toBe('recording');

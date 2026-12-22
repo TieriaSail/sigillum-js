@@ -6,8 +6,8 @@
  */
 
 import React, { useMemo, useEffect, useRef } from 'react';
-import type { SigillumRecordingSource } from '../core/types';
-import { isSigillumRecording, detectRecordingSourceWithReason } from '../core/types';
+import { detectRecordingSourceWithReason, isSigillumRecording } from '../core/types';
+import { readRecording } from '../observation/reader';
 import type { ReplayConfig, FieldMapping } from '../types';
 import type { ActionChainPlayerProps } from '../replay/ActionChainPlayer';
 
@@ -38,6 +38,27 @@ export interface ReplayRouterProps {
   onUnknownFormat?: (data: unknown) => void;
 }
 
+// v1 Web payloads can contain opaque packed events. Only ReplayPlayer knows
+// how to decode them. Web field mappings must never run on action recordings.
+function route(data: unknown, fieldMapping?: FieldMapping[]) {
+  try {
+    if (data && typeof data === 'object' && ('sigillum' in data || 'schemaVersion' in data)) {
+      if (Object.getOwnPropertyDescriptor(data, 'schemaVersion')?.value === 1 && isSigillumRecording(data)) {
+        if (data.source === 'web' || data.source === 'miniapp') {
+          return { source: data.source, recording: data.recording, mapping: fieldMapping };
+        }
+      }
+      // Explicit newer or malformed headers must never fall back to v1 inference.
+      return readRecording(data);
+    }
+    const legacy = detectRecordingSourceWithReason(data);
+    if (legacy.source) return { ...legacy, recording: data, mapping: fieldMapping };
+    return readRecording(data, fieldMapping);
+  } catch {
+    return { source: null, reason: 'Unreadable recording' } as const;
+  }
+}
+
 export const ReplayRouter: React.FC<ReplayRouterProps> = ({
   data,
   fieldMapping,
@@ -48,26 +69,20 @@ export const ReplayRouter: React.FC<ReplayRouterProps> = ({
   className,
   onUnknownFormat,
 }) => {
-  const { source, reason } = useMemo(() => {
-    if (isSigillumRecording(data)) {
-      const s = data.source;
-      if (s === 'web' || s === 'miniapp') return { source: s, reason: undefined };
-      return { source: null as SigillumRecordingSource | null, reason: `Invalid source in SigillumRecording: "${s}"` };
-    }
-    return detectRecordingSourceWithReason(data);
-  }, [data]);
+  const result = useMemo(
+    () => route(data, fieldMapping), [data, fieldMapping],
+  );
 
   if (!data) {
     return <div style={style} className={className}>No recording data</div>;
   }
 
-  if (source === 'web') {
-    const raw = isSigillumRecording(data) ? data.recording : data;
+  if (result.source === 'web') {
     return (
       <React.Suspense fallback={<div style={style}>Loading web player...</div>}>
         <LazyReplayPlayer
-          data={raw as Record<string, any>}
-          fieldMapping={fieldMapping}
+          data={result.recording as Record<string, any>}
+          fieldMapping={'mapping' in result ? result.mapping : undefined}
           config={replayConfig}
           style={style}
           className={className}
@@ -76,11 +91,11 @@ export const ReplayRouter: React.FC<ReplayRouterProps> = ({
     );
   }
 
-  if (source === 'miniapp') {
+  if (result.source === 'miniapp') {
     return (
       <React.Suspense fallback={<div style={style}>Loading action chain player...</div>}>
         <LazyActionChainPlayer
-          data={data as ActionChainPlayerProps['data']}
+          data={result.recording as ActionChainPlayerProps['data']}
           speed={speed}
           autoPlay={autoPlay}
           style={style}
@@ -89,7 +104,7 @@ export const ReplayRouter: React.FC<ReplayRouterProps> = ({
     );
   }
 
-  return <UnknownFormatFallback data={data} reason={reason} onUnknownFormat={onUnknownFormat} style={style} className={className} />;
+  return <UnknownFormatFallback data={data} reason={result.reason} onUnknownFormat={onUnknownFormat} style={style} className={className} />;
 };
 
 const UnknownFormatFallback: React.FC<{

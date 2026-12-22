@@ -1,3 +1,4 @@
+import { releaseChannel } from './release-policy.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -12,17 +13,8 @@ const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex'
 export const output = resolve('.release-candidate');
 export const archive = join(output, 'package.tgz');
 export const engines = ['chromium', 'firefox', 'webkit'];
-export const scenarios = ['start-stop', 'retry', 'two-tab-cache', 'ui-replay', 'action-replay'];
+export const scenarios = ['start-stop', 'retry', 'two-tab-cache', 'local-structure', 'ui-replay', 'action-replay'];
 const ci = process.env.GITHUB_ACTIONS === 'true';
-
-export function route(version, tag, branch, commit, tip) {
-  assert.equal(tag, 'v' + version, 'wrong tag');
-  assert.match(commit, /^[a-f0-9]{40}$/);
-  assert.equal(commit, tip, 'tag must point at the release branch tip');
-  if (branch === 'main' && /^1\.\d+\.\d+$/.test(version)) return 'latest';
-  if (branch === 'v2-dev' && /^2\.\d+\.\d+-beta\.\d+$/.test(version)) return 'beta';
-  throw new Error('not an approved release line');
-}
 
 function source() {
   const pkg = json('package.json');
@@ -79,13 +71,6 @@ export function checkReports(manifest, reports) {
     assert.equal(matches.length, 1, 'missing or duplicate engine');
     assert.deepEqual(matches[0], { engine, manifest, passed: scenarios });
   }
-}
-
-export function releaseChannel(m) {
-  assert.ok(ci && process.env.GITHUB_REF_TYPE === 'tag', 'release requires tag workflow');
-  const branch = m.version.startsWith('1.') ? 'main' : 'v2-dev';
-  const tip = git('ls-remote', '--exit-code', 'origin', 'refs/heads/' + branch).split(/\s/)[0];
-  return route(m.version, process.env.GITHUB_REF_NAME, branch, m.commit, tip);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

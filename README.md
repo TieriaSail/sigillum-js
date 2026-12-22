@@ -14,6 +14,8 @@
   <b>English</b> | <a href="./README.zh_CN.md">中文</a>
 </p>
 
+> **3.x is in development and unpublished.** Existing 2.x calls remain supported. See the [optional API and runnable example](#observation).
+
 ---
 
 > [!IMPORTANT]
@@ -265,6 +267,8 @@ recorder.pause();
 recorder.clearRecording();
 ```
 
+**3.x recording internals**　`SessionRecorder` keeps the 2.x Web API. It coordinates lifecycle, identity, upload, persistence and recovery. Each session owns a separate upload queue and write cursor. Stale callbacks cannot advance the next queue. Use the public package entry points.
+
 **Web recording and account changes**
 
 - Only one Web recorder can use the same rrweb `record` function at a time. A competing `start()` or `resume()` keeps the previous state and reports a conflict via `onError`. Pause, stop or destroy the active recorder, then retry explicitly. Do not start rrweb directly alongside it. When changing accounts, stop or destroy the previous recorder before starting the next one.
@@ -449,3 +453,69 @@ Issues and feature requests are welcome! Feel free to [open an issue](https://gi
 ---
 
 > Built with AI assistance.
+
+<a id="observation"></a>
+
+## Optional observation (3.0.0-beta.1)
+
+Use `sigillum-js/observation` independently. `readRecording(value, mapping?)`
+accepts supported historical recordings and v1/v2 envelopes. Check `source` and
+`reason` before routing. `readLegacyChunks(rows)` reads a single authorized Web
+cache session with a contiguous prefix. It never scans or deletes cache entries.
+The strict reader rejects unknown engines, ambiguous numeric streams and gaps.
+
+With dependencies installed in the 3.x checkout, run `npm run example:observation`. This builds the SDK and runs `examples/observation.mjs` with local fixtures. `npm run verify` also compiles and executes both translated examples from the packed archive as ESM and CommonJS.
+
+**From 2.x.** The legacy `detectRecordingSource` and `detectRecordingSourceWithReason` infer a source from the first event. `ReplayRouter` keeps raw and v1 behavior, including a matching `unpackFn` for packed Web recordings. Web aliases do not apply to actions. To reject ambiguous raw data, call `readRecording` first and stop on `source === null` to inspect `reason`. The router validates v2 envelopes strictly. Use 1–128 ASCII letters, digits, dots, underscores, colons or hyphens for the action session ID. The reader keeps the session ID, action types and timestamps, derives the time range and discards extra metadata. Recording versions are independent of SDK versions. The runnable example covers legacy cache import, action persistence, retries and erasure. Run the Web function below after consent and page load, with your storage, revocation signal and unique ID.
+
+<!-- observation-example -->
+```ts
+import { SessionRecorder } from 'sigillum-js'
+import { createStructureArchive, type SegmentStorage } from 'sigillum-js/observation'
+
+export async function capture(storage: SegmentStorage, signal: AbortSignal, recordingId: string) {
+  const recorder = new SessionRecorder({
+    webAccess: { mode: 'local', dom: true, export: true, signal }
+  })
+  const archive = createStructureArchive({
+    scope: 'demo', identityEpoch: 1, policyVersion: 'p1', recordingId,
+    persist: true, signal, storage
+  })
+  recorder.start()
+  await recorder.stop()
+  const saved = archive.save(recorder.exportRecording())
+  return { saved, archive, recorder }
+}
+```
+
+Only direct Web instances support webAccess. Omission keeps legacy behavior.
+Use `{ mode: 'off' }` if DOM reads are forbidden. Local mode allows rrweb to
+read the DOM, retains only projected metadata and full structures in memory,
+and disables legacy recovery and upload. This is not continuous visual replay.
+Export and the one-shot structure archive require separate grants. Keep the
+shared signal live until revocation. Abort clears the instance and attempts a
+local tombstone. Verify `archive.erase()` and retry a failed erase. External copies
+are the application's responsibility.
+
+For action segments construct `ActionJournal` with scope, identityEpoch,
+policyVersion, sessionId, a unique recordingId, optional link and signal,
+storage, sha256 and explicit actions, persist and send booleans. Supply a
+lowercase SHA-256 hex digest of the exact UTF-8 string. `seal(() => events)`
+projects permitted action types and timestamps. `flush(send)` matches v1
+receipts by scope, identityEpoch, recordingId, index and sha256, requiring
+durable accepted or duplicate. The default attempt timeout is 30 seconds.
+Timed-out I/O may still complete remotely. Retries reuse the same bytes.
+`close()` seals admission, `dispose()` releases local ownership, `erase()`
+writes a permanent local tombstone. Never reuse a recording ID.
+
+Provide durable atomic conditional storage. `createMiniAppStorage(api)` is for
+one synchronous writer in a single runtime only. Serialize other writers externally.
+Storage loss needs a new ID. No template compiler or visual player is enabled
+by this entry.
+
+### Recovery and storage boundaries
+
+- Pass raw cache rows from one authorized Web session to `readLegacyChunks`. Preserve `recoveryGuard`. The reader sorts chunks, accepts adjusted start times after pauses under one guard and preserves original event times. Older unguarded rows need one start time. Conflicting keys, guards or user IDs return `source: null`. The host must still check access and deletion status.
+- `readRecording` accepts rrweb 2 assets in identifiable Web streams. An asset alone cannot identify a stream. Complete v2 Web and action streams start at segment and sequence zero. Each preceding segment accounts for at least one event. Action segments contain 1–200 actions each. A single segment can establish plausible offsets. Use the complete manifest to detect missing segments.
+- During restricted Web capture, revocation or a cleanup failure on pause or stop clears and retires the instance. Renew permission before creating a new one.
+- Action queues and structure archives check scope, identity epoch and recording ID against both the storage key and the stored record. An instance that has observed deletion will ignore restored stale copies. Use a fresh recording ID after storage loss or uncertain ownership. Earlier 3.x development rows without these bindings remain untouched. Verify their ownership separately before handling them. The 2.x cache format is unchanged.

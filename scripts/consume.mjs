@@ -13,9 +13,9 @@ const read = path => JSON.parse(readFileSync(path, 'utf8'));
 const entries = {
   '.': 'SessionRecorder', './vue': 'createSigillumPlugin', './react': 'useSessionRecorder',
   './ui': 'ReplayPlayer',
+  './observation': 'readRecording',
 };
-const mini = manifest.version.startsWith('2.');
-if (mini) Object.assign(entries, {
+Object.assign(entries, {
   './miniapp': 'createMiniAppRecorder', './miniapp/taro': 'createTaroRecorder',
   './replay': 'TimelinePlayer',
 });
@@ -46,7 +46,19 @@ try {
         const id = 'sigillum-js' + name.slice(1);
         for (const mod of [await import(id), require(id)]) {
           assert.equal(typeof mod[symbol], 'function', id + ' ' + symbol);
-          if (MINI && name === '.') assert.equal(mod.SDK_VERSION, VERSION);
+          if (['.', './miniapp', './miniapp/taro', './replay'].includes(name)) {
+            const partial = { events: [{ type: 3 }] };
+            assert.equal(mod.detectRecordingSource(partial), 'web');
+            assert.deepEqual(mod.detectRecordingSourceWithReason({ events: [{ type: 'extension' }] }),
+              { source: 'miniapp' });
+          }
+          if (name === './observation') {
+            for (const key of ['ActionJournal','readRecordingLink','readLegacyChunks','createMiniAppStorage','createStructureArchive']) {
+              assert.equal(typeof mod[key], 'function', key);
+            }
+            assert.equal(mod.RECORDING_ENVELOPE_VERSION, 2);
+          }
+          if (name === '.') assert.equal(mod.SDK_VERSION, VERSION);
           if (name.startsWith('./miniapp')) assert.equal(mod.MINIAPP_SDK_VERSION, VERSION);
           if (name === './miniapp') {
             globalThis.wx = {};
@@ -60,7 +72,7 @@ try {
           }
         }
       }
-    `.replace('ENTRIES', JSON.stringify(list)).replace('MINI &&', mini + ' &&')
+    `.replace('ENTRIES', JSON.stringify(list))
       .replace(/\bVERSION\b/g, JSON.stringify(packed.version));
     writeFileSync(join(dir, 'check.mjs'), script);
     execFileSync(process.execPath, ['check.mjs'], { cwd: dir, stdio: 'inherit' });
