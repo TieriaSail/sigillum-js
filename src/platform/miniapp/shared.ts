@@ -4,18 +4,41 @@
  * Taro 和 WeChat 适配器中重复的通用逻辑提取到此处。
  */
 
+import { copyChunk } from '../../copyChunk';
 import type { TrackEvent } from '../../core/types';
 import type { ResolvedMonitoringConfig } from '../../core/presets';
+
+// Filter a detached event. A user filter may transform a form payload,
+// throw, or synchronously end the session that produced this interaction.
+export function interactionHandler(
+  config: ResolvedMonitoringConfig,
+  current: () => boolean,
+  capture: (event: TrackEvent) => void,
+) {
+  return (event: TrackEvent, accepted?: (data: TrackEvent['data']) => void): boolean => {
+    if (!current()) return false;
+    try {
+      if (config.eventFilter) {
+        event = copyChunk(event);
+        if (!current() || !config.eventFilter(event) || !current()) return false;
+      }
+      accepted?.(event.data);
+      if (!current()) return false;
+      capture(event);
+      return current();
+    } catch { return false; }
+  };
+}
 
 export class ThrottleManager {
   private timers = new Map<string, number>();
 
-  isThrottled(key: string, interval: number): boolean {
+  isThrottled(key: string, interval: number, remember = true): boolean {
     if (interval <= 0) return false;
     const now = Date.now();
     const last = this.timers.get(key) ?? 0;
     if (now - last < interval) return true;
-    this.timers.set(key, now);
+    if (remember) this.timers.set(key, now);
     return false;
   }
 }
@@ -49,7 +72,8 @@ export class ScrollDepthTracker {
       100,
       Math.round(((depth.maxScrollTop + depth.viewportHeight) / depth.scrollHeight) * 100),
     );
-    handler({
+    this.depthMap.delete(page);
+    interactionHandler(config, () => true, handler)({
       type: 'scroll_depth',
       timestamp: Date.now(),
       data: {
@@ -60,7 +84,6 @@ export class ScrollDepthTracker {
         viewportHeight: depth.viewportHeight,
       },
     });
-    this.depthMap.delete(page);
   }
 }
 
@@ -123,12 +146,14 @@ const hooks = new WeakMap<Function, { listeners: Set<MethodObserver>; restore: (
 export function observeMethod(
   host: any, key: string, listener: MethodObserver,
 ): () => void {
-  const original = host[key];
+  let original: unknown;
+  try { original = host[key]; }
+  catch { return () => {}; }
   if (typeof original !== 'function') return () => {};
   let hook = hooks.get(original);
   if (!hook) {
     const group = new Set<MethodObserver>();
-    const own = Object.prototype.hasOwnProperty.call(host, key);
+    let own: boolean;
     const wrapper = function (this: unknown, first: unknown) {
       for (const observe of [...group]) {
         if (!group.has(observe)) continue;
@@ -136,7 +161,10 @@ export function observeMethod(
       }
       return Reflect.apply(original, this, arguments);
     };
-    if (!Reflect.set(host, key, wrapper)) return () => {};
+    try {
+      own = Object.prototype.hasOwnProperty.call(host, key);
+      if (!Reflect.set(host, key, wrapper)) return () => {};
+    } catch { return () => {}; }
     const restore = () => {
       if (host[key] !== wrapper) return;
       if (own) Reflect.set(host, key, original);
@@ -148,6 +176,66 @@ export function observeMethod(
   const { listeners, restore } = hook;
   listeners.add(listener);
   return () => {
-    if (listeners.delete(listener) && !listeners.size) restore();
+    if (listeners.delete(listener) && !listeners.size) {
+      try { restore(); } catch { /* a locked wrapper now delegates without observing */ }
+    }
   };
+}
+
+// Without offAppShow/offAppHide the host keeps each registered handler
+// for its lifetime. Retain one dispatcher per platform and phase, and only
+// the callbacks for currently subscribed sessions inside it.
+type AppPhase = 'Show' | 'Hide';
+type AppListeners = Set<() => void>;
+const permanent = new WeakMap<object, Partial<Record<AppPhase, AppListeners>>>();
+
+// Keep native closures separate from per-subscription callback scopes.
+function appDispatcher(listeners: AppListeners): () => void {
+  return () => {
+    for (const notify of [...listeners]) {
+      if (!listeners.has(notify)) continue;
+      try { notify(); } catch { /* isolate independent recorders */ }
+    }
+  };
+}
+
+function subscribePermanent(api: any, phase: AppPhase, callback: () => void): () => void {
+  const phases = permanent.get(api) ?? {};
+  permanent.set(api, phases);
+  const listeners = phases[phase] ?? new Set<() => void>();
+  const subscription = () => callback();
+  listeners.add(subscription);
+  if (!phases[phase]) {
+    phases[phase] = listeners;
+    try {
+      api[`onApp${phase}`](appDispatcher(listeners));
+    } catch (error) {
+      delete phases[phase];
+      listeners.clear();
+      throw error;
+    }
+  }
+  return () => { listeners.delete(subscription); };
+}
+
+// A host can support only part of the lifecycle API, or register before
+// throwing. Invalidate the callback even if native unsubscription is absent.
+export function listenApp(api: any, phase: 'Show' | 'Hide', callback: () => void): () => void {
+  const add = `onApp${phase}`;
+  const remove = `offApp${phase}`;
+  if (typeof api?.[add] !== 'function' || typeof api.onAppShow !== 'function') return () => {};
+  if (typeof api[remove] !== 'function') return subscribePermanent(api, phase, callback);
+  let listener: (() => void) | undefined = callback;
+  const handler = () => listener?.();
+  const off = () => {
+    if (!listener) return;
+    listener = undefined;
+    api[remove]?.(handler);
+  };
+  try { api[add](handler); }
+  catch (error) {
+    try { off(); } catch { /* preserve the registration failure */ }
+    throw error;
+  }
+  return off;
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { build } from 'tsup';
 import { archive, engines, output, scenarios, verify } from '../candidate.mjs';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Only run on an isolated Actions runner');
@@ -11,9 +12,20 @@ const engine = process.argv[2];
 assert.ok(engines.includes(engine));
 const manifest = verify();
 const { default: playwright } = await import('playwright');
-const browser = await playwright[engine].launch({headless: true});
+const replay = execFileSync('tar', ['-xOzf', archive, 'package/dist/replay/index.js']);
+const ui = execFileSync('tar', ['-xOzf', archive, 'package/dist/ui/index.js']);
 const sdk = execFileSync('tar', ['-xOzf', archive, 'package/dist/index.js']);
 const rrweb = readFileSync('node_modules/rrweb/dist/rrweb.js');
+await build({
+  config: false, entry: ['scripts/browser/peers.mjs'], outDir: join(output, 'host'),
+  silent: true, platform: 'browser', format: ['esm'], noExternal: [/.*/],
+  define: { 'process.env.NODE_ENV': '"production"' },
+});
+const peers = readFileSync(join(output, 'host/peers.js'));
+const modules = new Map([
+  ['/replay.js', replay], ['/sdk.js', sdk], ['/rrweb.js', rrweb], ['/ui.js', ui], ['/peers.js', peers],
+]);
+const browser = await playwright[engine].launch({headless: true});
 const passed = [];
 try {
   for (const scenario of scenarios) {
@@ -24,13 +36,98 @@ try {
     await context.route('**/*', route => {
       const path = new URL(route.request().url()).pathname;
       if (path === '/') return route.fulfill({
-        contentType: 'text/html', body: '<!doctype html><script type="importmap">{"imports":{"rrweb":"/rrweb.js"}}</script><button>Test</button>',
+        contentType: 'text/html', body: '<!doctype html><script type="importmap">{"imports":{"rrweb":"/rrweb.js","react":"/peers.js","react/jsx-runtime":"/peers.js"}}</script><button>Test</button>',
       });
-      if (path !== '/sdk.js' && path !== '/rrweb.js') return route.abort();
-      return route.fulfill({ contentType: 'text/javascript', body: path === '/sdk.js' ? sdk : rrweb });
+      if (!modules.has(path)) return route.abort();
+      return route.fulfill({ contentType: 'text/javascript', body: modules.get(path) });
     });
     try {
       await page.goto('https://example.invalid/');
+      if (scenario === 'action-replay') {
+        await page.evaluate(async () => {
+          const { default: React, createRoot } = await import('/peers.js');
+          const { ActionChainPlayer, TimelinePlayer } = await import('/replay.js');
+          const events = [0, 0, 2000].map(timestamp => ({ timestamp, type: 'tap', data: {} }));
+          const seen = [];
+          const timeline = new TimelinePlayer({
+            events, onEvent: (_, index) => { seen.push(index); timeline.destroy(); },
+          });
+          timeline.play();
+          if (seen.length !== 1 || timeline.getStatus() !== 'idle') throw Error('Late timeline event');
+
+          const form = document.body.appendChild(document.createElement('form'));
+          let submissions = 0;
+          form.addEventListener('submit', event => { event.preventDefault(); submissions++; });
+          const highlighted = [];
+          const root = createRoot(form);
+          try {
+            root.render(React.createElement(ActionChainPlayer, {
+              data: { sessionId: 'sample', startTime: 0, endTime: 2000, duration: 2000, events },
+              onActionHighlight: (_, index) => highlighted.push(index),
+            }));
+            const deadline = performance.now() + 5000;
+            while (!form.querySelector('button')) {
+              if (performance.now() > deadline) throw Error('Action player did not mount');
+              await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            form.querySelector('button').click();
+          } finally {
+            root.unmount();
+          }
+          await new Promise(resolve => setTimeout(resolve, 150));
+          if (submissions || highlighted.length !== 1 || highlighted[0] !== 0) throw Error('Action player affected the host');
+        });
+        assert.deepEqual(errors, []);
+        passed.push(scenario);
+        continue;
+      }
+      if (scenario === 'ui-replay') {
+        await page.evaluate(async () => {
+          const { SessionRecorder } = await import('/sdk.js');
+          const { default: React, createRoot } = await import('/peers.js');
+          const { ReplayPlayer } = await import('/ui.js');
+          const recorder = new SessionRecorder({ cache: { enabled: false } });
+          recorder.start();
+          await recorder.stop();
+          const data = recorder.exportRecording()?.recording;
+          recorder.destroy();
+          if (!data?.events.some(e => e.type === 2)) throw Error('Missing full snapshot');
+          const target = document.body.appendChild(document.createElement('div'));
+          target.style.cssText = 'width:640px;height:480px';
+          const root = createRoot(target);
+          const render = (data, className) => root.render(React.createElement(ReplayPlayer, {
+            data, className, onFinish: () => {},
+          }));
+          const until = async (ready, label) => {
+            const deadline = performance.now() + 5000;
+            while (!ready()) {
+              if (performance.now() > deadline) throw Error(label);
+              await new Promise(resolve => setTimeout(resolve, 20));
+            }
+          };
+          try {
+            render({ ...data, events: data.events.slice(0, 1) }, 'invalid');
+            await until(() => target.textContent.includes('Failed to load player'), 'Expected a rejected recording');
+            render(data, 'valid');
+            const frame = () => target.querySelector('iframe');
+            const ready = () => frame()?.contentDocument?.querySelector('button')?.textContent === 'Test'
+              && target.querySelector('button');
+            await until(ready, 'Full snapshot did not recover');
+            const first = frame();
+            if (first.getAttribute('sandbox') !== 'allow-same-origin') throw Error('Unexpected replay sandbox');
+            render(data, 'changed');
+            await until(() => target.firstElementChild?.className === 'changed', 'Host did not rerender');
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            if (!first.isConnected || first !== frame() || !ready()) throw Error('Replay restarted after rerender');
+          } finally {
+            root.unmount();
+          }
+          if (target.childElementCount) throw Error('Replay retained after unmount');
+        });
+        assert.deepEqual(errors, []);
+        passed.push(scenario);
+        continue;
+      }
       if (scenario === 'two-tab-cache') {
         const other = await context.newPage();
         other.on('pageerror', error => errors.push(error.message));
@@ -89,6 +186,24 @@ try {
         assert.deepEqual(await other.evaluate(id => window.recover(id), id), { uploads: [], stored: 1 });
         assert.equal(await other.evaluate(() => window.previousCount()), 0);
         await page.evaluate(() => window.owner.destroy());
+        await other.evaluate(async () => {
+          const { SessionRecorder } = await import('/sdk.js');
+          for (const enabled of [false, () => false, () => { throw Error('no consent'); }]) {
+            let calls = 0;
+            const disabled = new SessionRecorder({
+              enabled, cache: { enabled: true }, maxRetries: 0,
+              beforeUpload(chunk) { calls++; return chunk; },
+              onUpload: async () => { calls++; return { success: true }; },
+            });
+            try {
+              disabled.start();
+              await Promise.resolve();
+              if (disabled.getStatus() !== 'idle' || disabled.cacheManager || calls) {
+                throw Error('disabled recorder accessed cache');
+              }
+            } finally { disabled.destroy(); }
+          }
+        });
         assert.deepEqual(await other.evaluate(id => window.recover(id), id), { uploads: [id], stored: 0 });
         assert.deepEqual(await other.evaluate(id => window.recover(id), id), { uploads: [id], stored: 0 });
         await other.close();
@@ -133,6 +248,24 @@ try {
           history[key](null, '', '#' + key);
         }
         if (recorder.getRouteChanges().length < 2) throw new Error('missing route changes');
+        const sessionId = recorder.getSessionId();
+        recorder.pause();
+        if (recorder.getStatus() !== 'paused') throw Error('not paused');
+        for (const [i, key] of methods.entries()) {
+          if (history[key] !== originals[i]) throw Error('hook survived pause ' + key);
+        }
+        window.dispatchEvent(new Event('pagehide'));
+        if (sent.length) throw Error('upload while paused');
+        recorder.resume();
+        if (recorder.getStatus() !== 'recording' || recorder.getSessionId() !== sessionId) {
+          throw Error('resume lost the recording');
+        }
+        for (const [i, key] of methods.entries()) {
+          if (history[key] === originals[i]) throw Error('missing hook after resume ' + key);
+          for (const [j, receiver] of receivers.entries()) {
+            if (probe(history[key], receiver) !== baseline[i][j]) throw Error('resume changed receiver ' + key);
+          }
+        }
         button.click();
         await recorder.stop();
         for (const [i, key] of methods.entries()) {
@@ -147,6 +280,207 @@ try {
           throw new Error('missing final segment or full snapshot');
         }
         if (scenario === 'retry' && sent[0] !== sent[1]) throw new Error('retry changed');
+        if (scenario === 'start-stop') {
+          // Run the actual interval. Clearing while paused inside preparation
+          // must retire this generation before its transport is invoked.
+          let signal;
+          let deadline;
+          let dispatches = 0;
+          const prepared = new Promise((resolve, reject) => {
+            signal = resolve;
+            deadline = setTimeout(() => reject(Error('missing scheduled segment')), 3000);
+          });
+          const interrupted = new mod.SessionRecorder({
+            cache: { enabled: false }, maxRetries: 0,
+            chunkedUpload: { enabled: true, interval: 25 },
+            beforeUpload(chunk) {
+              interrupted.pause();
+              interrupted.clearRecording();
+              signal(chunk);
+              return chunk;
+            },
+            async onUpload() { dispatches++; return { success: true }; },
+          });
+          try {
+            interrupted.start();
+            const captured = await prepared;
+            await new Promise(resolve => setTimeout(resolve, 0));
+            if (captured.isFinal || !captured.events.some(e => e.type === 2) ||
+                interrupted.getStatus() !== 'idle' || dispatches !== 0) {
+              throw Error('cleared session dispatched a scheduled segment');
+            }
+          } finally {
+            clearTimeout(deadline);
+            interrupted.destroy();
+          }
+
+          // Exercise the packaged recorder with host properties denied independently.
+          const restrict = (target, key) => {
+            const descriptor = Object.getOwnPropertyDescriptor(target, key);
+            Object.defineProperty(target, key, {
+              configurable: true,
+              get() { throw new DOMException('restricted', 'SecurityError'); },
+            });
+            return () => descriptor
+              ? Object.defineProperty(target, key, descriptor)
+              : Reflect.deleteProperty(target, key);
+          };
+          const partial = new mod.SessionRecorder({ cache: { enabled: true, saveInterval: 60000 } });
+          try {
+            const restoreNetwork = restrict(navigator, 'connection');
+            try { partial.start(); } finally { restoreNetwork(); }
+            if (partial.getStatus() !== 'recording' || partial.getMetadata()?.connectionType !== 'unknown') {
+              throw Error('unavailable connection prevented startup');
+            }
+            window.dispatchEvent(new Event('pagehide'));
+            while (partial.cacheWrite) await partial.cacheWrite;
+            const read = () => partial.cacheManager.getSessionChunks(partial.getSessionId());
+            if (!(await read()).some(row => row.events.some(e => e.type === 2))) throw Error('missing cached baseline');
+            partial.pause();
+            const restoreScreen = restrict(window, 'screen');
+            try {
+              partial.identify('fixture-owner');
+              while (partial.cacheWrite) await partial.cacheWrite;
+              if (!(await read()).some(row => row.metadata?.user?.userId === 'fixture-owner')) {
+                throw Error('missing owner after denied screen read');
+              }
+              await partial.stop();
+              const data = partial.exportRecording()?.recording;
+              if (data?.metadata?.user?.userId !== 'fixture-owner' || data.screenResolution !== '') {
+                throw Error('missing owner on export');
+              }
+            } finally { restoreScreen(); }
+          } finally { partial.destroy(); }
+
+          // Positive control first. Verify that opting out still works when
+          // a custom packer would otherwise hide the event source.
+          const input = document.body.appendChild(document.createElement('input'));
+          const media = document.body.appendChild(document.createElement('video'));
+          const scroller = document.body.appendChild(document.createElement('div'));
+          let hostChanges = 0;
+          input.addEventListener('change', () => hostChanges++);
+          for (const enabled of [true, false]) {
+            const packed = [];
+            const captured = [];
+            const probeRecorder = new mod.SessionRecorder({
+              cache: { enabled: false },
+              rrwebConfig: {
+                recordInput: enabled, recordMedia: enabled, recordScroll: enabled,
+                packFn(event) {
+                  if (event.type === 3) packed.push(event.data.source);
+                  return JSON.stringify(event);
+                },
+              },
+              onEventEmit: item => captured.push(JSON.parse(item)),
+            });
+            try {
+              probeRecorder.start();
+              if (probeRecorder.getStatus() !== 'recording') throw Error('capture control failed to start');
+              input.value = enabled ? 'allowed' : 'excluded';
+              input.dispatchEvent(new Event('change', { bubbles: true }));
+              scroller.dispatchEvent(new Event('scroll'));
+              media.dispatchEvent(new Event('play'));
+              await probeRecorder.stop();
+              const observed = captured.filter(event => event.type === 3).map(event => event.data.source);
+              if (!captured.some(event => event.type === 2)) throw Error('missing control snapshot');
+              for (const source of [3, 5, 7]) {
+                if (packed.includes(source) !== enabled || observed.includes(source) !== enabled) {
+                  throw Error('incorrect capture option for source ' + source);
+                }
+              }
+            } finally { probeRecorder.destroy(); }
+          }
+          if (hostChanges !== 2) throw Error('host change handler skipped');
+
+          const password = document.body.appendChild(document.createElement('input'));
+          const cleared = document.body.appendChild(document.createElement('textarea'));
+          const marker = 'synthetic-private-';
+          password.type = 'password';
+          password.value = marker + 'initial';
+          cleared.defaultValue = marker + 'cleared';
+          cleared.value = '';
+          const before = [];
+          const packed = [];
+          const emitted = [];
+          let changes = 0;
+          password.addEventListener('change', () => changes++);
+          const change = value => {
+            password.value = value;
+            password.dispatchEvent(new Event('change', { bubbles: true }));
+          };
+          change(marker + 'native');
+          const privacy = new mod.SessionRecorder({
+            cache: { enabled: false },
+            rrwebConfig: {
+              privacy: { maskInputOptions: { email: true, textarea: true } },
+              plugins: [{ name: 'inspect', options: {}, eventProcessor(event) {
+                before.push(JSON.stringify(event));
+                return event;
+              } }],
+              packFn(event) {
+                const value = JSON.stringify(event);
+                packed.push(value);
+                return value;
+              },
+            },
+            onEventEmit: event => emitted.push(event),
+          });
+          try {
+            privacy.start();
+            // Trigger change before the mutation observer can mark a revealed password.
+            password.type = 'text';
+            change(marker + 'changed');
+            const added = document.createElement('input');
+            added.type = 'email';
+            added.defaultValue = marker + 'added';
+            added.value = '';
+            document.body.appendChild(added);
+            await new Promise(resolve => setTimeout(resolve, 50));
+            await privacy.stop();
+            if (changes !== 2 || password.value !== marker + 'changed' || added.value || cleared.value ||
+                added.defaultValue !== marker + 'added' || cleared.defaultValue !== marker + 'cleared') {
+              throw Error('host form changed');
+            }
+            for (const stage of [before, packed, emitted]) {
+              if (stage.some(value => value.includes(marker))) throw Error('masked input appeared in recording');
+              const events = stage.map(value => JSON.parse(value));
+              if (!events.some(e => e.type === 2) || !events.some(e => e.type === 3 && e.data.source === 5) ||
+                  !events.some(e => e.data?.adds?.some(a => a.node.tagName === 'input'))) {
+                throw Error('missing privacy probe events');
+              }
+            }
+          } finally { privacy.destroy(); }
+
+          const inputs = ['hidden', 'checkbox', 'radio'].map(type => {
+            const field = document.body.appendChild(document.createElement('input'));
+            field.type = type;
+            field.value = marker + type;
+            return field;
+          });
+          const masked = [];
+          const allFields = new mod.SessionRecorder({
+            cache: { enabled: false },
+            rrwebConfig: { privacy: { maskAllInputs: true } },
+            onEventEmit: event => masked.push(event),
+          });
+          try {
+            allFields.start();
+            for (const field of inputs) {
+              field.checked = true;
+              field.setAttribute('value', marker + field.type + '-changed');
+              field.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+            await new Promise(resolve => setTimeout(resolve, 50));
+            await allFields.stop();
+            if (JSON.stringify(masked).includes(marker) || !masked.some(e => e.type === 2) ||
+                masked.filter(e => e.type === 3 && e.data.source === 5).length < inputs.length) {
+              throw Error('missing or unmasked form controls');
+            }
+            for (const field of inputs) {
+              if (!field.checked || field.value !== marker + field.type + '-changed') throw Error('host input changed');
+            }
+          } finally { allFields.destroy(); }
+        }
         return sent.length;
       }, {scenario, version: manifest.version});
       assert.equal(count, scenario === 'retry' ? 2 : 1);

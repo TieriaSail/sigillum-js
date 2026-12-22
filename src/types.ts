@@ -156,7 +156,7 @@ export interface RawRecordingData {
 
 // ==================== 上传结果 ====================
 
-/** 上传结果 */
+/** 上传结果。仅布尔值 true 表示服务端已确认接收。 */
 export interface UploadResult {
   success: boolean;
   /** 失败时是否应重试（分段上传使用） */
@@ -216,7 +216,7 @@ export interface PrivacyConfig {
   /** 是否屏蔽所有输入 @default false */
   maskAllInputs?: boolean;
   /**
-   * 按输入类型精确控制遮盖
+   * 按输入类型精确控制遮盖。省略 password 时仍默认遮盖密码。
    * 支持：color, date, datetime-local, email, month, number,
    * range, search, tel, text, time, url, week, textarea, select, password
    * @default { password: true }
@@ -293,7 +293,7 @@ export interface RrwebConfig {
   recordScroll?: boolean;
   /** 滚动采样间隔（毫秒）@default 150 */
   scrollInterval?: number;
-  /** 是否记录输入事件 @default true */
+  /** 是否记录输入增量事件。快照遮蔽请设置 privacy.maskAllInputs。@default true */
   recordInput?: boolean;
   /** 是否记录媒体交互 @default true */
   recordMedia?: boolean;
@@ -435,11 +435,11 @@ export interface SessionRecorderOptions {
    * ```ts
    * {
    *   onUpload: async (chunk) => {
-   *     await fetch('/api/recording', {
+   *     const response = await fetch('/api/recording', {
    *       method: 'POST',
    *       body: JSON.stringify(chunk),
    *     });
-   *     return { success: true };
+   *     return { success: response.ok, shouldRetry: response.status >= 500 };
    *   },
    *   chunkedUpload: { enabled: true, interval: 60000 },
    * }
@@ -448,13 +448,13 @@ export interface SessionRecorderOptions {
   onUpload?: (chunk: RecordingChunk) => Promise<UploadResult>;
 
   // ========== 字段映射 ==========
-  /** 字段映射配置 */
+  /** 保留兼容。录制器不自动映射上传字段，请在 onUpload 中按后端约定序列化。 */
   fieldMapping?: FieldMapping[];
   /** 上传前额外处理（接收 RecordingChunk，返回处理后的对象） */
   beforeUpload?: (chunk: RecordingChunk) => RecordingChunk;
 
   // ========== 启用条件 ==========
-  /** 是否启用（支持函数，可以做条件判断）@default true */
+  /** 是否允许启动和自动恢复。函数应同步返回布尔值，关闭或抛错时不启动恢复。@default true */
   enabled?: boolean | (() => boolean);
 
   // ========== 缓存配置（防崩溃）==========
@@ -647,7 +647,7 @@ export interface ReplayConfig {
 export interface ReplayPlayerProps {
   /** 后端返回的数据 */
   data: Record<string, any>;
-  /** 字段映射（与录制时相同） */
+  /** 回放字段映射，需与实际存储格式对应 */
   fieldMapping?: FieldMapping[];
   /** 回放配置 */
   config?: ReplayConfig;

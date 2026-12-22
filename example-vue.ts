@@ -18,12 +18,12 @@
  *
  * app.use(createSigillumPlugin({
  *   onUpload: async (data) => {
- *     await fetch('/api/recordings', {
+ *     const response = await fetch('/api/recordings', {
  *       method: 'POST',
  *       headers: { 'Content-Type': 'application/json' },
  *       body: JSON.stringify(data),
  *     });
- *     return { success: true };
+ *     return { success: response.ok, shouldRetry: response.status >= 500 };
  *   },
  *   // autoStart: true（默认），安装插件即自动开始录制
  * }));
@@ -45,24 +45,12 @@
  * const app = createApp(App);
  *
  * app.use(createSigillumPlugin({
- *   fieldMapping: [
- *     ['sessionId', 'id'],
- *     ['events', 'content', JSON.stringify, JSON.parse],
- *     ['startTime', 'start_at'],
- *     ['endTime', 'end_at'],
- *     ['duration', 'duration_ms'],
- *     ['url', 'page_url'],
- *   ],
- *   beforeUpload: (data) => ({
- *     ...data,
- *     user_id: getCurrentUserId(),
- *     created_at: new Date().toISOString(),
- *   }),
- *   onUpload: async (data) => {
+ *   beforeUpload: chunk => ({ ...chunk, client: 'web' }),
+ *   onUpload: async ({ sessionId, events, ...rest }) => {
  *     const res = await fetch('/api/recordings', {
  *       method: 'POST',
  *       headers: { 'Content-Type': 'application/json' },
- *       body: JSON.stringify(data),
+ *       body: JSON.stringify({ ...rest, id: sessionId, content: JSON.stringify(events) }),
  *     });
  *     return { success: res.ok };
  *   },
@@ -149,11 +137,11 @@
  * onMounted(() => {
  *   const recorder = getRecorder({
  *     onUpload: async (data) => {
- *       await fetch('/api/recordings', {
+ *       const response = await fetch('/api/recordings', {
  *         method: 'POST',
  *         body: JSON.stringify(data),
  *       });
- *       return { success: true };
+ *       return { success: response.ok, shouldRetry: response.status >= 500 };
  *     },
  *   });
  *   recorder.start();
@@ -182,16 +170,7 @@
  *
  * app.use(createSigillumPlugin({
  *   // 条件启用：生产环境 10% 采样
- *   enabled: () => !isProd || Math.random() < 0.1,
- *
- *   // 字段映射
- *   fieldMapping: [
- *     ['sessionId', 'id'],
- *     ['events', 'content', JSON.stringify, JSON.parse],
- *     ['startTime', 'start_at'],
- *     ['endTime', 'end_at'],
- *     ['duration', 'duration_ms'],
- *   ],
+ *   enabled: !isProd || Math.random() < 0.1,
  *
  *   rrwebConfig: {
  *     recordMouseMove: true,

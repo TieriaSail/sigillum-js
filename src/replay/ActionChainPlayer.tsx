@@ -44,33 +44,38 @@ function getRowBackground(type: string, isActive: boolean): string {
   return 'transparent';
 }
 
-export const ActionChainPlayer: React.FC<ActionChainPlayerProps> = ({
-  data: rawData,
-  style,
-  speed: initialSpeed = 1,
-  autoPlay = false,
-  onActionHighlight,
+export const ActionChainPlayer: React.FC<ActionChainPlayerProps> = ({ data, ...controls }) => {
+  const raw = useMemo(() => {
+    try { return unwrapRecording(data).recording as MiniAppRawRecordingData; }
+    catch { return null; }
+  }, [data]);
+  const chain = useMemo(() => {
+    try {
+      if (!Array.isArray(raw?.events) || raw.events.some(event => !event || typeof event.type !== 'string')) return null;
+      const result = buildActionChain(raw);
+      if (result.pageGroups.some(group => typeof group.page !== 'string')) return null;
+      return result;
+    } catch {
+      // Only decode stored data here. Host callbacks run outside this boundary.
+      return null;
+    }
+  }, [raw]);
+  if (!chain) return <div style={controls.style}>Unable to read action recording</div>;
+  return <ActionChainView {...controls} chain={chain} />;
+};
+
+const ActionChainView: React.FC<Omit<ActionChainPlayerProps, 'data'> & {
+  chain: ReturnType<typeof buildActionChain>;
+}> = ({
+  chain, style, speed: initialSpeed = 1, autoPlay = false, onActionHighlight,
 }) => {
-  const data = useMemo<MiniAppRawRecordingData>(
-    () => unwrapRecording(rawData).recording as MiniAppRawRecordingData,
-    [rawData],
-  );
-  const chain = useMemo(() => buildActionChain(data), [data]);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(initialSpeed);
   const [currentTime, setCurrentTime] = useState(0);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-
-  // 组件卸载时清理定时器，防止泄漏
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
-  }, []);
-
-  const flatActions = useMemo(() => chain.actions, [chain]);
+  const flatActions = chain.actions;
+  const pending = useRef<{ actions: ActionNode[]; index: number; remaining: number } | null>(null);
 
   const flatIndexMap = useMemo(() => {
     const map = new Map<ActionNode, number>();
@@ -88,91 +93,66 @@ export const ActionChainPlayer: React.FC<ActionChainPlayerProps> = ({
     setSpeed(initialSpeed);
   }, [initialSpeed]);
 
-  const speedRef = useRef(speed);
-  useEffect(() => {
-    speedRef.current = speed;
-  });
-
-  const playNext = useCallback((fromIndex: number) => {
-    if (fromIndex >= flatActions.length) {
-      setPlaying(false);
-      return;
-    }
-
-    setActiveIndex(fromIndex);
-    setCurrentTime(flatActions[fromIndex].relativeTime);
-    onActionHighlightRef.current?.(flatActions[fromIndex], fromIndex);
-
-    const el = scrollRef.current?.querySelector(`[data-action-idx="${fromIndex}"]`);
-    el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-
-    if (fromIndex < flatActions.length - 1) {
-      const gap = flatActions[fromIndex + 1].relativeTime - flatActions[fromIndex].relativeTime;
-      const safeSpeed = Math.max(0.1, speedRef.current);
-      const delay = Math.max(gap / safeSpeed, 80);
-      timerRef.current = setTimeout(() => playNext(fromIndex + 1), delay);
-    } else {
-      setPlaying(false);
-    }
+  const highlight = useCallback((index: number) => {
+    const action = flatActions[index];
+    if (!action) return;
+    pending.current = null;
+    setActiveIndex(index);
+    setCurrentTime(action.relativeTime);
+    if (index === flatActions.length - 1) setPlaying(false);
+    onActionHighlightRef.current?.(action, index);
+    const el = scrollRef.current?.querySelector(`[data-action-idx="${index}"]`);
+    el?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
   }, [flatActions]);
 
-  const handlePlayPause = useCallback(() => {
-    if (playing) {
-      if (timerRef.current) clearTimeout(timerRef.current);
-      setPlaying(false);
-    } else {
-      setPlaying(true);
-      const startFrom = activeIndex >= flatActions.length - 1 ? 0 : activeIndex + 1;
-      playNext(startFrom);
-    }
-  }, [playing, activeIndex, flatActions.length, playNext]);
-
-  const playNextRef = useRef(playNext);
+  // Data changes cancel the old schedule. Do not highlight twice on an effect replay.
+  const previous = useRef<{ actions: ActionNode[]; autoPlay: boolean } | null>(null);
   useEffect(() => {
-    playNextRef.current = playNext;
-  });
-
-  // data 变化时重置播放状态
-  const dataRef = useRef(data);
-  useEffect(() => {
-    if (dataRef.current !== data) {
-      dataRef.current = data;
+    const prior = previous.current;
+    if (prior?.actions === flatActions && prior.autoPlay === autoPlay) return;
+    previous.current = { actions: flatActions, autoPlay };
+    if (prior?.actions !== flatActions) {
+      pending.current = null;
       setActiveIndex(-1);
       setCurrentTime(0);
-      setPlaying(false);
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
     }
-  }, [data]);
+    setPlaying(autoPlay && flatActions.length > 1);
+    if (autoPlay && flatActions.length) highlight(0);
+  }, [autoPlay, flatActions, highlight]);
 
-  // autoPlay 变化时控制播放状态
+  // Keep the remaining gap in recording milliseconds across pause and rate changes.
   useEffect(() => {
-    if (autoPlay && flatActions.length > 0) {
-      setPlaying(true);
-      playNextRef.current(0);
-    } else if (!autoPlay) {
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      setPlaying(false);
-    }
+    const current = flatActions[activeIndex];
+    const next = flatActions[activeIndex + 1];
+    if (!playing || !current || !next) return;
+    const rate = Number.isFinite(speed) ? Math.max(0.1, speed) : 1;
+    const saved = pending.current;
+    const wait = saved?.actions === flatActions && saved.index === activeIndex
+      ? saved
+      : { actions: flatActions, index: activeIndex, remaining: Math.max(next.relativeTime - current.relativeTime, 80 * rate) };
+    pending.current = wait;
+    const started = Date.now();
+    const timer = setTimeout(() => {
+      if (pending.current === wait) highlight(activeIndex + 1);
+    }, wait.remaining / rate);
     return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
+      clearTimeout(timer);
+      wait.remaining = Math.max(0, wait.remaining - Math.max(0, Date.now() - started) * rate);
     };
-  }, [autoPlay, data, flatActions.length]);
+  }, [playing, activeIndex, flatActions, speed, highlight]);
+
+  const handlePlayPause = useCallback(() => {
+    if (!flatActions.length) return;
+    setPlaying(!playing);
+    if (!playing && !pending.current) {
+      highlight(activeIndex >= flatActions.length - 1 ? 0 : activeIndex + 1);
+    }
+  }, [playing, activeIndex, flatActions.length, highlight]);
 
   const handleActionClick = useCallback((idx: number) => {
-    if (playing) {
-      if (timerRef.current) clearTimeout(timerRef.current);
-      setPlaying(false);
-    }
-    setActiveIndex(idx);
-    setCurrentTime(flatActions[idx].relativeTime);
-    onActionHighlightRef.current?.(flatActions[idx], idx);
-  }, [playing, flatActions]);
+    setPlaying(false);
+    highlight(idx);
+  }, [highlight]);
 
   const rangeMax = flatActions.length > 0 ? flatActions.length - 1 : 0;
 
@@ -218,6 +198,8 @@ export const ActionChainPlayer: React.FC<ActionChainPlayerProps> = ({
         padding: '8px 16px', borderBottom: '1px solid #e8e8e8',
       }}>
         <button
+          type="button"
+          disabled={flatActions.length === 0}
           onClick={handlePlayPause}
           aria-label={playing ? '暂停' : '播放'}
           style={{

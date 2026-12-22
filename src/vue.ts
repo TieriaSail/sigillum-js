@@ -16,8 +16,8 @@
  * const app = createApp(App);
  * app.use(createSigillumPlugin({
  *   onUpload: async (data) => {
- *     await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(data) });
- *     return { success: true };
+ *     const response = await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(data) });
+ *     return { success: response.ok, shouldRetry: response.status >= 500 };
  *   },
  * }));
  * app.mount('#app');
@@ -84,14 +84,10 @@ export interface SigillumPluginOptions extends SessionRecorderOptions {
  * const app = createApp(App);
  * app.use(createSigillumPlugin({
  *   onUpload: async (data) => {
- *     await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(data) });
- *     return { success: true };
+ *     const response = await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(data) });
+ *     return { success: response.ok, shouldRetry: response.status >= 500 };
  *   },
  *   autoStart: true, // 默认 true，自动开始录制
- *   fieldMapping: [
- *     ['sessionId', 'id'],
- *     ['events', 'content', JSON.stringify, JSON.parse],
- *   ],
  * }));
  * app.mount('#app');
  * ```
@@ -191,8 +187,8 @@ export interface UseAutoRecordVueOptions {
  *   ref, // 传入后 status / sessionId 自动成为 Ref<T>
  *   recorderOptions: {
  *     onUpload: async (data) => {
- *       await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(data) });
- *       return { success: true };
+ *       const response = await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(data) });
+ *       return { success: response.ok, shouldRetry: response.status >= 500 };
  *     },
  *   },
  * });

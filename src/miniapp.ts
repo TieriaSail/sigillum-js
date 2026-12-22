@@ -8,16 +8,14 @@
 
 import type {
   MiniAppRecorderOptions,
-  TrackEvent,
   MiniAppRecordingStatus,
   MiniAppRecordingSummary,
   MiniAppRawRecordingData,
   MiniAppSessionMetadata,
 } from './core/types';
-import { EventRecorder } from './core/EventRecorder';
+import { createLifecycle } from './platform/miniapp/lifecycle';
 import { WechatAdapter } from './platform/miniapp/wechat';
 import type { MiniAppEventObject } from './platform/miniapp/types';
-import type { Unsubscribe } from './platform/types';
 
 export interface MiniAppRecorderInstance {
   start(): void;
@@ -46,109 +44,26 @@ export function createMiniAppRecorder(
   options: MiniAppRecorderOptions & { platform?: 'wechat'; appVersion?: string },
 ): MiniAppRecorderInstance {
   const adapter = new WechatAdapter({ monitoring: options.monitoring });
-  const recorder = new EventRecorder(options, detach);
-  const interceptor = adapter.createEventInterceptor((event: TrackEvent) => {
-    recorder.captureEvent(event);
-  });
-
-  const unsubscribers: Unsubscribe[] = [];
-  let destroyed = false;
-  let generation = 0;
-
-  function detach(): void {
-    generation++;
-    interceptor.stop();
-    for (const unsubscribe of unsubscribers.splice(0)) {
-      try { unsubscribe(); } catch { /* stale callbacks are also guarded */ }
-    }
-  }
+  const { recorder, interceptor, start, pause, resume, destroy } = createLifecycle(
+    adapter, options,
+  );
 
   const instance: MiniAppRecorderInstance = {
-    start() {
-      if (destroyed || recorder.getStatus() === 'recording' || recorder.getStatus() === 'paused') return;
-      const previous = ++generation;
-      const current = () => generation === previous && !destroyed;
-      recorder.start(adapter.platform, options.appVersion);
-      if (!current() || recorder.getStatus() !== 'recording') return;
-      interceptor.start();
-
-      unsubscribers.push(
-        adapter.onPageShow((page) => {
-          if (!current()) return;
-          const from = recorder.getCurrentPage();
-          recorder.setCurrentPage(page.path);
-          recorder.captureEvent({
-            type: 'page_enter',
-            timestamp: Date.now(),
-            data: { page: page.path, from, query: page.query },
-          });
-        }),
-      );
-
-      unsubscribers.push(
-        adapter.onPageHide((page) => {
-          if (!current()) return;
-          adapter.emitScrollDepth((e) => recorder.captureEvent(e), page.path);
-          recorder.captureEvent({
-            type: 'page_leave',
-            timestamp: Date.now(),
-            data: { page: page.path },
-          });
-        }),
-      );
-
-      unsubscribers.push(
-        adapter.onAppHide(() => {
-          if (!current()) return;
-          recorder.captureEvent({
-            type: 'app_hide',
-            timestamp: Date.now(),
-            data: {},
-          });
-          instance.pause();
-        }),
-      );
-
-      unsubscribers.push(
-        adapter.onAppShow(() => {
-          if (!current()) return;
-          instance.resume();
-          recorder.captureEvent({
-            type: 'app_show',
-            timestamp: Date.now(),
-            data: {},
-          });
-        }),
-      );
-    },
-
-    async stop() {
-      await recorder.stop();
-    },
-
-    pause() {
-      interceptor.stop();
-      recorder.pause();
-    },
-
-    resume() {
-      if (destroyed || recorder.getStatus() !== 'paused') return;
-      recorder.resume();
-      if (recorder.getStatus() !== 'recording') return;
-      interceptor.start();
-    },
-
+    start,
+    stop: () => recorder.stop(),
+    pause,
+    resume,
     destroy() {
-      if (destroyed) return;
-      destroyed = true;
-      detach();
-      recorder.destroy();
-      adapter.destroy();
+      destroy();
       if (globalInstance === instance) globalInstance = null;
     },
 
     track(type: string, e: MiniAppEventObject) {
-      interceptor.track(type, e);
+      try { interceptor.track(type, e); }
+      catch (error) {
+        try { options.onError?.(error instanceof Error ? error : new Error(String(error))); }
+        catch { /* isolate diagnostics */ }
+      }
     },
 
     identify(userId: string, traits?: Record<string, unknown>) {

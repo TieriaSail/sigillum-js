@@ -51,6 +51,106 @@ describe('SessionRecorder', () => {
     vi.restoreAllMocks();
   });
 
+  function restrict(target: object, key: string) {
+    const original = Object.getOwnPropertyDescriptor(target, key);
+    Object.defineProperty(target, key, {
+      configurable: true,
+      get() { throw new DOMException('Restricted by host', 'SecurityError'); },
+    });
+    return () => {
+      if (original) Object.defineProperty(target, key, original);
+      else Reflect.deleteProperty(target, key);
+    };
+  }
+
+  it.each([
+    [navigator, 'connection', 'connectionType', 'unknown'],
+    [navigator, 'language', 'language', ''],
+    [document, 'title', 'title', ''],
+    [window, 'devicePixelRatio', 'devicePixelRatio', 1],
+    [Intl, 'DateTimeFormat', 'timezone', ''],
+  ] as const)('starts with restricted metadata #%#', (target, key, field, fallback) => {
+    recorder = new SessionRecorder(defaultOptions);
+    recorder.identify('owner');
+    const restore = restrict(target, key);
+    try { recorder.start(); } finally { restore(); }
+    expect(recorder.getStatus()).toBe('recording');
+    expect(recorder.getMetadata()).toMatchObject({ [field]: fallback, user: { userId: 'owner' } });
+  });
+
+  describe('rrweb teardown', () => {
+    it.each(['pause', 'stop', 'destroy'] as const)('contains a cleanup error during %s and releases resources', async action => {
+      const failure = new Error('cleanup');
+      const onError = vi.fn(() => { throw new Error('reporter'); });
+      const original = history.pushState;
+      const removed = vi.spyOn(window, 'removeEventListener');
+      const hidden = vi.spyOn(document, 'removeEventListener');
+      recorder = new SessionRecorder({ ...defaultOptions, onError, saveOnVisibilityHidden: true });
+      recorder.start();
+      const old = mockEmitFn!;
+      old({ type: 2, timestamp: 1, data: {} });
+      expect(history.pushState).not.toBe(original);
+      mockStopFn.mockImplementationOnce(() => { throw failure; });
+      await recorder[action]();
+      expect(onError).toHaveBeenCalledExactlyOnceWith(failure);
+      expect(mockStopFn).toHaveBeenCalledOnce();
+      expect(recorder.getStatus()).toBe(action === 'pause' ? 'paused' : action === 'stop' ? 'stopped' : 'idle');
+      expect(history.pushState).toBe(original);
+      expect(removed).toHaveBeenCalledWith('pagehide', expect.any(Function));
+      expect(hidden).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
+      old({ type: 2, timestamp: 2, data: {} });
+      expect(recorder.getEventCount()).toBe(action === 'destroy' ? 0 : 1);
+      expect(defaultOptions.onUpload).toHaveBeenCalledTimes(action === 'stop' ? 1 : 0);
+      if (action === 'pause') recorder.resume();
+      else if (action === 'stop') recorder.start();
+      expect(recorder.getStatus()).toBe(action === 'destroy' ? 'idle' : 'recording');
+    });
+
+    it.each(['pause', 'stop', 'destroy'] as const)('keeps destruction terminal during %s', async action => {
+      recorder = new SessionRecorder(defaultOptions);
+      recorder.start();
+      mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+      mockStopFn.mockImplementationOnce(() => { recorder.destroy(); });
+      await recorder[action]();
+      expect(mockStopFn).toHaveBeenCalledOnce();
+      expect(defaultOptions.onUpload).not.toHaveBeenCalled();
+      expect(recorder.getStatus()).toBe('idle');
+      expect(recorder.getEventCount()).toBe(0);
+    });
+
+    it.each(['pause', 'stop'] as const)('prevents old events reaching replacement credentials during %s', async action => {
+      recorder = new SessionRecorder(defaultOptions);
+      recorder.identify('first');
+      recorder.start();
+      const old = recorder.getSessionId();
+      mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+      mockStopFn.mockImplementationOnce(() => { recorder.identify('second'); });
+      await recorder[action]();
+      expect(mockStopFn).toHaveBeenCalledOnce();
+      expect(defaultOptions.onUpload).not.toHaveBeenCalled();
+      expect(recorder.getStatus()).toBe(action === 'pause' ? 'paused' : 'stopped');
+      recorder.start();
+      expect(recorder.getSessionId()).not.toBe(old);
+      expect(recorder.getMetadata()?.user?.userId).toBe('second');
+      expect(recorder.getEventCount()).toBe(0);
+    });
+
+    it('removes the exact unload handlers when paused and then cleared', () => {
+      const add = vi.spyOn(window, 'addEventListener');
+      const remove = vi.spyOn(window, 'removeEventListener');
+      const visible = vi.spyOn(document, 'addEventListener');
+      const hidden = vi.spyOn(document, 'removeEventListener');
+      recorder = new SessionRecorder({ ...defaultOptions, saveOnVisibilityHidden: true });
+      recorder.start();
+      const hide = add.mock.calls.find(([name]) => name === 'pagehide')![1];
+      const visibility = visible.mock.calls.find(([name]) => name === 'visibilitychange')![1];
+      recorder.pause();
+      recorder.clearRecording();
+      expect(remove).toHaveBeenCalledWith('pagehide', hide);
+      expect(hidden).toHaveBeenCalledWith('visibilitychange', visibility);
+    });
+  });
+
   describe('controls inside rrweb setup', () => {
     it.each(['switch', 'pause', 'stop', 'clear', 'id', 'destroy'])('honors %s before rrweb returns', async action => {
       const cleanup = vi.fn();
@@ -229,6 +329,175 @@ describe('SessionRecorder', () => {
     });
     afterEach(() => { vi.unstubAllGlobals(); });
 
+    it.each([
+      [window, 'screen'], [navigator, 'userAgent'], [window, 'innerWidth'],
+    ] as const)('binds cached sessions despite restricted metadata #%#', async (target, key) => {
+      recorder = new SessionRecorder({ cache: { enabled: true, saveInterval: 60000 } });
+      const internal = recorder as any;
+      await internal.cacheManager.dbReady;
+      recorder.start();
+      mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+      internal.saveToCache();
+      await internal.cacheWrite;
+      recorder.pause();
+      const id = recorder.getSessionId();
+      expect(await internal.cacheManager.getSessionChunks(id)).toHaveLength(1);
+      const restore = restrict(target, key);
+      try {
+        recorder.identify('owner');
+        while (internal.cacheWrite) await internal.cacheWrite;
+        const rows = await internal.cacheManager.getSessionChunks(id);
+        expect(rows.some((r: any) => r.metadata?.user?.userId === 'owner')).toBe(true);
+        await recorder.stop();
+        expect(recorder.exportRecording()?.recording.metadata?.user?.userId).toBe('owner');
+      } finally { restore(); }
+    });
+
+    it('handles restricted metadata in page lifecycle listeners without losing the cache fallback', async () => {
+      recorder = new SessionRecorder({ cache: { enabled: true, saveInterval: 60000 },
+        uploadOnUnload: true, beaconUrl: '/capture', saveOnVisibilityHidden: true });
+      const internal = recorder as any;
+      await internal.cacheManager.dbReady;
+      recorder.start();
+      mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+      const restoreBeacon = restrict(navigator, 'sendBeacon');
+      const restoreVisibility = restrict(document, 'visibilityState');
+      try {
+        internal.unloadHandler();
+        while (internal.cacheWrite) await internal.cacheWrite;
+        expect(await internal.cacheManager.getSessionChunks(recorder.getSessionId())).toHaveLength(1);
+        internal.visibilityHandler();
+      } finally { restoreBeacon(); restoreVisibility(); }
+    });
+
+    it.each(['prepare', 'send'])('retains unsent data for unprintable failure in %s', async phase => {
+      const onError = vi.fn();
+      const fail = () => { throw Object.create(null); };
+      recorder = new SessionRecorder({ cache: { enabled: true, saveInterval: 60000 }, maxRetries: 0,
+        beforeUpload: phase === 'prepare' ? fail : undefined, onUpload: async () => fail(), onError });
+      const internal = recorder as any;
+      await internal.cacheManager.dbReady;
+      recorder.start();
+      mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+      await recorder.stop();
+      const rows = await internal.cacheManager.getSessionChunks(recorder.getSessionId());
+      expect(rows.flatMap((r: any) => r.events)).toHaveLength(1);
+      expect(onError).toHaveBeenCalledWith(expect.any(Error));
+    });
+
+    it.each(['write', 'append', 'stop'])('preserves a competing recording at %s after a lease check', async mode => {
+      recorder = new SessionRecorder({ cache: { enabled: true, saveInterval: 60000 } });
+      const internal = recorder as any;
+      const store = internal.cacheManager;
+      await store.dbReady;
+      recorder.start();
+      await internal.uploads.lease.ready;
+      mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+      const id = recorder.getSessionId();
+      const other = {
+        ...internal.cacheChunk(0, []), startTime: 123,
+        recoveryGuard: { sessionId: id, token: 'b'.repeat(32) },
+      };
+      // Simulate a second context without Web Locks reusing the external ID.
+      if (mode === 'write') await store.saveChunk(other);
+      internal.saveToCache();
+      await internal.cacheWrite;
+      if (mode !== 'write') {
+        expect(internal.lastCachedConfirmedIndex).toBe(1);
+        await store.clear();
+        await store.saveChunk(other);
+        if (mode === 'append') {
+          mockEmitFn?.({ type: 3, timestamp: 2, data: {} });
+          internal.saveToCache();
+          await internal.cacheWrite;
+          expect(internal.lastCachedConfirmedIndex).toBe(1);
+        } else await recorder.stop();
+      }
+      const rows = await store.getSessionChunks(id);
+      expect(rows.map((row: any) => row.startTime)).toEqual([123]);
+      if (mode === 'write') expect(internal.lastCachedConfirmedIndex).toBe(0);
+    });
+
+    it.each(['off', 'predicate', 'throw', 'later', 'enabled'])(
+      'gates automatic cache recovery on enablement (%s)', async mode => {
+        const first = new SessionRecorder({ cache: { enabled: true } });
+        const internal = first as any;
+        await internal.cacheManager.dbReady;
+        first.start();
+        const sessionId = first.getSessionId();
+        mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+        internal.saveToCache();
+        await internal.cacheWrite;
+        expect(await internal.cacheManager.getSessionChunks(sessionId)).toHaveLength(1);
+        first.destroy();
+
+        let allowed = mode === 'enabled';
+        const enable = vi.fn(() => { if (mode === 'throw') throw Error('denied'); return allowed; });
+        const onUpload = vi.fn().mockResolvedValue({ success: true });
+        const beforeUpload = vi.fn(chunk => chunk);
+        const opened = vi.spyOn(indexedDB, 'open');
+        const recover = vi.spyOn(SessionRecorder.prototype as any, 'recoverCachedRecordings');
+        recorder = new SessionRecorder({ cache: { enabled: true }, enabled: mode === 'off' ? false : enable,
+          beforeUpload, onUpload });
+        if (mode !== 'enabled') recorder.start();
+        await Promise.resolve();
+        await Promise.all(recover.mock.results.map(result => result.value));
+        if (mode !== 'enabled') {
+          expect(beforeUpload).not.toHaveBeenCalled();
+          expect(onUpload).not.toHaveBeenCalled();
+          expect(opened).not.toHaveBeenCalled();
+        }
+        if (mode === 'later') {
+          allowed = true;
+          recorder.start();
+          await Promise.all(recover.mock.results.map(result => result.value));
+          expect(enable).toHaveBeenCalledTimes(2);
+        }
+        if (allowed) {
+          expect(onUpload).toHaveBeenCalledOnce();
+          expect(onUpload.mock.calls[0][0]).toMatchObject({ sessionId, isRecovery: true });
+        }
+      });
+
+    it('does not run a deferred enablement decision after destruction', async () => {
+      const enabled = vi.fn(() => true);
+      const opened = vi.spyOn(indexedDB, 'open');
+      recorder = new SessionRecorder({ enabled, cache: { enabled: true }, onUpload: vi.fn() });
+      recorder.destroy();
+      await Promise.resolve();
+      expect(enabled).not.toHaveBeenCalled();
+      expect(opened).not.toHaveBeenCalled();
+    });
+
+    it('refuses an asynchronous enablement result without starting recovery', async () => {
+      const opened = vi.spyOn(indexedDB, 'open');
+      recorder = new SessionRecorder({
+        enabled: (() => Promise.reject(Error('not a synchronous decision'))) as any,
+        cache: { enabled: true }, onUpload: vi.fn(),
+      });
+      recorder.start();
+      await Promise.resolve();
+      expect(recorder.getStatus()).toBe('idle');
+      expect(opened).not.toHaveBeenCalled();
+    });
+
+    it('does not confirm a write interrupted by a database version change', async () => {
+      recorder = new SessionRecorder({ cache: { enabled: true, saveInterval: 60000 } });
+      const internal = recorder as any;
+      const store = internal.cacheManager;
+      await store.dbReady;
+      recorder.start();
+      mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+      await internal.uploads.lease?.ready;
+      internal.saveToCache();
+      queueMicrotask(() => store.db?.onversionchange());
+      await internal.cacheWrite;
+      expect(store.connected).toBe(false);
+      expect(internal.lastCachedConfirmedIndex).toBe(0);
+      expect(internal.lastCachedEventIndex).toBe(0);
+      expect(recorder.getEventCount()).toBe(1);
+    });
+
     it.each(['rebound', 'acknowledged'])('retires the block once the cache is %s', async mode => {
       const send = vi.fn().mockResolvedValue({ success: true });
       const base = { cache: { enabled: true, saveInterval: 60000 }, onUpload: send };
@@ -378,6 +647,309 @@ describe('SessionRecorder', () => {
         deleteSession: vi.fn(),
       };
     }
+
+    it('trims a confirmed intermediate chunk even with a remapped final flag', async () => {
+      recorder = new SessionRecorder({ ...defaultOptions, beforeUpload: c => ({ ...c, isFinal: true }) });
+      recorder.start();
+      mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+      expect(await (recorder as any).uploadChunk(false)).toBe(true);
+      expect(recorder.getEventCount()).toBe(0);
+      await recorder.stop();
+    });
+
+    it('keeps the tail when a retried chunk has a remapped final flag', async () => {
+      const send = vi.fn().mockResolvedValueOnce({ success: false }).mockResolvedValue({ success: true });
+      recorder = new SessionRecorder({ cache: { enabled: false }, maxRetries: 0, onUpload: send,
+        beforeUpload: chunk => ({ ...chunk, isFinal: true }) });
+      recorder.start();
+      mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+      await (recorder as any).uploadChunk(false);
+      mockEmitFn?.({ type: 3, timestamp: 2, data: { source: 3 } });
+      await recorder.stop();
+      expect(send.mock.calls.map(([c]) => [c.chunkIndex, c.isFinal, c.events.map((e: any) => e.timestamp)]))
+        .toEqual([[0, true, [1]], [0, true, [1]], [1, true, [2]]]);
+    });
+
+    it('keeps same-time tags with their original multiplicity across cumulative cache rows', async () => {
+      const cache = fakeCache('tags');
+      const [row] = await cache.getSessionChunks();
+      const tags = [1, 2, 2].map(n => ({ name: 'cart', timestamp: 1, data: { n } }));
+      cache.getSessionChunks.mockResolvedValue([1, 3, 3].map((count, i) => ({
+        ...row, cacheChunkIndex: i, tags: tags.slice(0, count),
+        events: Array.from({ length: 1700 }, (_, j) => ({
+          timestamp: 1 + i * 1700 + j, type: 5, data: { tag: 'cart', payload: j },
+        })),
+      })) as any);
+      const send = vi.fn().mockResolvedValue({ success: true });
+      recorder = new SessionRecorder({ cache: { enabled: false }, onUpload: send });
+      (recorder as any).cacheManager = cache;
+      await (recorder as any).recoverCachedRecordings();
+      expect(send).toHaveBeenCalledTimes(2);
+      for (const [chunk] of send.mock.calls) {
+        expect(chunk.tags).toEqual(tags);
+        expect(chunk.summary.tagCount).toBe(3);
+      }
+    });
+
+    describe('delivery boundaries', () => {
+      it.each([false, true])('filters only disabled interaction sources before packing and buffering (packed=%s)', async packed => {
+        const pack = vi.fn((e: any) => JSON.stringify(e));
+        const sources = [3, 5, 7, 2];
+        for (const disabled of [3, 5, 7]) {
+          const onEventEmit = vi.fn();
+          const send = vi.fn().mockResolvedValue({ success: true });
+          const fire = (options: any, source: number) => {
+            const event = { type: 3, data: { source }, timestamp: source };
+            options.emit(options.packFn ? options.packFn(event) : event);
+          };
+          let installed: any;
+          (record as any).mockImplementationOnce((options: any) => {
+            installed = options;
+            fire(options, disabled);
+            return mockStopFn;
+          });
+          pack.mockClear();
+          recorder = new SessionRecorder({
+            cache: { enabled: false }, onUpload: send, onEventEmit,
+            rrwebConfig: { recordScroll: disabled !== 3, recordInput: disabled !== 5, recordMedia: disabled !== 7,
+              packFn: packed ? pack : undefined },
+          });
+          recorder.start();
+          for (const source of sources) fire(installed, source);
+          await recorder.stop();
+          const expected = sources.filter(source => source !== disabled);
+          const events = send.mock.calls[0][0].events;
+          expect(events.map((e: any) => (packed ? JSON.parse(e) : e).data.source)).toEqual(expected);
+          expect(onEventEmit.mock.calls.map(([e]) => e)).toEqual(events);
+          expect(recorder.getEventCount()).toBe(expected.length);
+          if (packed) expect(pack.mock.calls.map(([e]) => e.data.source)).toEqual(expected);
+          recorder.destroy();
+        }
+      });
+
+      it.each([['false'], [1], [{}], [[]]])('does not discard recovered data for a non-boolean success %j', async success => {
+        const cache = fakeCache('wrong-success');
+        const onError = vi.fn();
+        const send = vi.fn().mockResolvedValueOnce({ success }).mockResolvedValue({ success: true });
+        recorder = new SessionRecorder({ cache: { enabled: false }, maxRetries: 0, onUpload: send, onError });
+        (recorder as any).cacheManager = cache;
+        await (recorder as any).recoverCachedRecordings();
+        expect(send).toHaveBeenCalledOnce();
+        expect(cache.deleteSession).not.toHaveBeenCalled();
+        expect(onError).toHaveBeenCalledOnce();
+        await (recorder as any).recoverCachedRecordings();
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(cache.deleteSession).toHaveBeenCalledOnce();
+      });
+
+      it('keeps the pending Web segment on malformed success and retries the exact bytes', async () => {
+        const sent: string[] = [];
+        const onError = vi.fn();
+        const send = vi.fn(async chunk => {
+          sent.push(JSON.stringify(chunk));
+          return sent.length === 1 ? { success: 'false' as any } : { success: true };
+        });
+        recorder = new SessionRecorder({ cache: { enabled: false }, onUpload: send, maxRetries: 0, onError,
+          chunkedUpload: { enabled: true, interval: 1000 } });
+        recorder.start();
+        mockEmitFn?.({ type: 2, data: {}, timestamp: 1 });
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(recorder.getEventCount()).toBe(1);
+        expect(onError).toHaveBeenCalledOnce();
+        mockEmitFn?.({ type: 3, data: {}, timestamp: 2 });
+        await recorder.stop();
+        expect(sent).toHaveLength(3);
+        expect(sent[0]).toBe(sent[1]);
+        expect(JSON.parse(sent[2])).toMatchObject({ isFinal: true, chunkIndex: 1, events: [{ timestamp: 2 }] });
+      });
+
+      it('does not dispatch a 5s retry after a successful interval with no new events', async () => {
+        const send = vi.fn().mockResolvedValue({ success: true });
+        recorder = new SessionRecorder({ ...defaultOptions, onUpload: send,
+          chunkedUpload: { enabled: true, interval: 10000 } });
+        recorder.start();
+        mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+        await vi.advanceTimersByTimeAsync(20000);
+        expect(send).toHaveBeenCalledOnce();
+        mockEmitFn?.({ type: 3, timestamp: 2, data: {} });
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(send).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(send).toHaveBeenCalledTimes(2);
+      });
+
+      it('honors only boolean retry requests during a Web attempt', async () => {
+        const send = vi.fn().mockResolvedValue({ success: false, shouldRetry: 'false' });
+        recorder = new SessionRecorder({ ...defaultOptions, maxRetries: 2, onUpload: send });
+        recorder.start();
+        mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+        const stopped = recorder.stop();
+        await vi.advanceTimersByTimeAsync(4000);
+        await stopped;
+        expect(send).toHaveBeenCalledOnce();
+      });
+    });
+
+    describe('Web snapshot ownership', () => {
+      it('separates user traits, tags, route history and SDK custom payloads from their callers', async () => {
+        const send = vi.fn().mockResolvedValue({ success: true });
+        recorder = new SessionRecorder({ ...defaultOptions, onUpload: send });
+        recorder.start();
+        mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+        const traits = { nested: { account: 'first' } };
+        const data = { nested: { section: 'old' } };
+        recorder.identify('first', traits);
+        recorder.addTag('page', data);
+        history.pushState(null, '', '#snapshot-owner');
+        const routes = recorder.getRouteChanges();
+        const route = routes[0].to;
+        traits.nested.account = 'second';
+        data.nested.section = 'new';
+        recorder.getMetadata()!.user!.traits!.nested.account = 'edited';
+        routes[0].to = 'edited';
+        recorder.getSummary()!.routeChanges[0].to = 'edited-again';
+        await recorder.stop();
+        const sent = send.mock.calls[0][0];
+        expect(sent.metadata.user.traits.nested.account).toBe('first');
+        expect(sent.tags[0].data.nested.section).toBe('old');
+        expect(sent.summary.routeChanges[0].to).toBe(route);
+        expect(mockAddCustomEvent.mock.calls.find(([name]) => name === 'sigillum-identify')![1].traits.nested.account).toBe('first');
+        expect(mockAddCustomEvent.mock.calls.find(([name]) => name === 'sigillum-tag')![1].data.nested.section).toBe('old');
+      });
+
+      it('keeps observation edits out of memory, the outgoing segment and the cache', async () => {
+        const cache = { saveChunk: vi.fn().mockResolvedValue(undefined) };
+        const send = vi.fn().mockResolvedValue({ success: false });
+        recorder = new SessionRecorder({ ...defaultOptions, onUpload: send,
+          onEventEmit(event) { event.data.field = 'overwritten'; } });
+        (recorder as any).cacheManager = cache;
+        recorder.start();
+        mockEmitFn?.({ type: 2, timestamp: 1, data: { field: 'masked' } });
+        await recorder.stop();
+        const exported = recorder.exportRecording()!.recording;
+        for (const item of [exported, cache.saveChunk.mock.calls[0][0], send.mock.calls[0][0]]) {
+          expect(item.events[0].data.field).toBe('masked');
+        }
+      });
+
+      it('takes ownership of plugin and custom event data at emission', async () => {
+        recorder = new SessionRecorder(defaultOptions);
+        recorder.start();
+        for (const type of [5, 6]) {
+          const data = { payload: { label: 'original' } };
+          mockEmitFn?.({ type, timestamp: type, data });
+          data.payload.label = 'later';
+        }
+        await recorder.stop();
+        expect(recorder.exportRecording()!.recording.events.map(e => e.data.payload.label)).toEqual(['original', 'original']);
+      });
+
+      it.each([true, false])('isolates exports made during stop, structuredClone=%s', async native => {
+        if (!native) vi.stubGlobal('structuredClone', undefined);
+        try {
+          const send = vi.fn().mockResolvedValue({ success: true });
+          recorder = new SessionRecorder({ ...defaultOptions, onUpload: send });
+          recorder.identify('first', { nested: { account: 'initial' } });
+          recorder.start();
+          recorder.addTag('tag', { nested: { section: 'original' } });
+          mockEmitFn?.({ type: 2, timestamp: 1, data: { field: 'masked' } });
+          const closing = recorder.stop();
+          const exported = recorder.exportRecording()!.recording;
+          exported.events[0].data.field = 'exposed';
+          exported.tags[0].data!.nested.section = 'changed';
+          exported.metadata!.user!.traits!.nested.account = 'second';
+          await closing;
+          for (const item of [recorder.exportRecording()!.recording, send.mock.calls[0][0]]) {
+            expect(item.events[0].data.field).toBe('masked');
+            expect(item.tags[0].data.nested.section).toBe('original');
+            expect(item.metadata.user.traits.nested.account).toBe('initial');
+          }
+        } finally { if (!native) vi.unstubAllGlobals(); }
+      });
+
+      it('isolates invalid trait and tag fields without dropping an account switch', async () => {
+        const send = vi.fn().mockResolvedValue({ success: true });
+        const onError = vi.fn(() => { throw Error('diagnostic'); });
+        recorder = new SessionRecorder({ ...defaultOptions, onUpload: send, onError });
+        recorder.identify('first');
+        recorder.start();
+        const id = recorder.getSessionId();
+        const bad = { get field(): never { throw new Error('unreadable'); } };
+        recorder.identify('second', bad);
+        expect(recorder.getSessionId()).not.toBe(id);
+        recorder.addTag('saved', bad);
+        mockEmitFn?.({ type: 2, timestamp: 1, data: {} });
+        await recorder.stop();
+        expect(send).toHaveBeenCalledOnce();
+        expect(send.mock.calls[0][0].metadata.user.userId).toBe('second');
+        expect(send.mock.calls[0][0].metadata.user.traits).toBeUndefined();
+        expect(send.mock.calls[0][0].tags[0].data).toBeUndefined();
+        expect(onError).toHaveBeenCalledTimes(2);
+      });
+    });
+
+    describe('delivery checkpoints', () => {
+      it.each(['cached first', 'pending write', 'failed checkpoint', 'keep memory'])(
+        'does not re-upload fully acknowledged data after a simulated restart (%s)', async mode => {
+        const rows = new Map<number, any>();
+        let commit!: () => void;
+        let failOnce = mode === 'failed checkpoint';
+        const cache = {
+          saveChunk: vi.fn(async row => {
+            if (mode === 'pending write' && !rows.size) await new Promise<void>(ok => { commit = ok; });
+            if (failOnce && rows.size) { failOnce = false; throw Error('storage busy'); }
+            rows.set(row.cacheChunkIndex, structuredClone(row));
+          }),
+          getAllSessions: async () => [{ sessionId: 'checkpoint' }],
+          getSessionChunks: async () => Array.from(rows.values()),
+          deleteSession: vi.fn(),
+        };
+        const sent = vi.fn().mockResolvedValue({ success: true });
+        recorder = new SessionRecorder({ ...defaultOptions, onUpload: sent, cache: { enabled: false },
+          chunkedUpload: { enabled: true, interval: 10000, trimEventsAfterUpload: mode !== 'keep memory' } });
+        const internals = recorder as any;
+        internals.cacheManager = cache;
+        recorder.setSessionId('checkpoint');
+        recorder.start();
+        mockEmitFn?.({ type: 2, data: { node: { id: 1 } }, timestamp: 1 });
+        internals.saveToCache();
+        if (mode !== 'pending write') await internals.cacheWrite;
+        await vi.advanceTimersByTimeAsync(10000);
+        expect(sent).toHaveBeenCalledOnce();
+        if (mode === 'pending write') commit();
+        while (internals.cacheWrite) await internals.cacheWrite;
+        internals.saveToCache();
+        while (internals.cacheWrite) await internals.cacheWrite;
+        const writes = cache.saveChunk.mock.calls.length;
+        internals.saveToCache();
+        expect(cache.saveChunk).toHaveBeenCalledTimes(writes);
+        expect(recorder.getEventCount()).toBe(mode === 'keep memory' ? 1 : 0);
+        recorder.destroy();
+        const replay = vi.fn().mockResolvedValue({ success: true });
+        recorder = new SessionRecorder({ ...defaultOptions, onUpload: replay });
+        (recorder as any).cacheManager = cache;
+        await (recorder as any).recoverCachedRecordings();
+        expect(replay).not.toHaveBeenCalled();
+        expect(cache.deleteSession).toHaveBeenCalledWith('checkpoint');
+        expect([...rows.values()].flatMap(r => r.events)).toHaveLength(1);
+      });
+
+      it.each([['lastChunkEventIndex', 7], ['lastChunkEventIndex', '6'], ['lastChunkEventIndex', 0.5],
+        ['chunkIndex', -1], ['chunkIndex', Infinity], ['chunkIndex', '1']] as const)(
+        'retains the original cache on an invalid %s of %s', async (key, value) => {
+        const cache = fakeCache('checkpoint-invalid');
+        const [chunk] = await cache.getSessionChunks();
+        cache.getSessionChunks.mockResolvedValue([{ ...chunk, [key]: value }]);
+        const send = vi.fn().mockResolvedValue({ success: true });
+        const onError = vi.fn();
+        recorder = new SessionRecorder({ ...defaultOptions, onUpload: send, onError });
+        (recorder as any).cacheManager = cache;
+        await (recorder as any).recoverCachedRecordings();
+        expect(send).not.toHaveBeenCalled();
+        expect(cache.deleteSession).not.toHaveBeenCalled();
+        expect(onError).toHaveBeenCalledOnce();
+      });
+    });
 
     describe('synchronous recording startup', () => {
       function initialEvents() {
@@ -1882,6 +2454,84 @@ describe('SessionRecorder', () => {
       expect(recordCall.packFn).toBe(mockPackFn);
     });
 
+    it.each(['hidden', 'checkbox', 'radio', 'password', 'password-opt-out'])(
+      'protects form values before processing (%s)', kind => {
+        const revealing = kind.startsWith('password');
+        const optedOut = kind === 'password-opt-out';
+        const type = revealing ? 'password' : kind;
+        const field = document.createElement('input');
+        field.type = type;
+        field.value = 'sample';
+        const saved = Object.getOwnPropertyDescriptor(record, 'mirror');
+        Object.defineProperty(record, 'mirror', { configurable: true, value: { getNode: () => field } });
+        try {
+          recorder = new SessionRecorder({ ...defaultOptions, rrwebConfig: { privacy: {
+            maskAllInputs: !revealing, maskInputOptions: { password: !optedOut },
+          } } });
+          recorder.start();
+          const processor = (record as any).mock.calls[0][0].plugins[0].eventProcessor;
+          const node = { id: 7, tagName: 'input', attributes: { type, value: revealing && !optedOut ? '******' : 'sample' } };
+          const first = processor({ type: 2, data: { node } });
+          if (revealing) field.type = 'text';
+          const changed = processor({ type: 3, data: { source: 5, id: 7, text: 'sample', isChecked: true } });
+          const attr = processor({ type: 3, data: { source: 0, attributes: [{ id: 7, attributes: { value: 'sample' } }] } });
+          for (const event of [first, changed, attr]) expect(JSON.stringify(event).includes('sample')).toBe(optedOut);
+          expect(changed.data.isChecked).toBe(true);
+          expect(field.value).toBe('sample');
+        } finally {
+          if (saved) Object.defineProperty(record, 'mirror', saved);
+          else Reflect.deleteProperty(record, 'mirror');
+        }
+      });
+
+    it.each(['pause', 'restart'])('remembers a password field revealed across %s', async mode => {
+      const field = document.createElement('input');
+      field.type = 'password';
+      field.value = 'sample';
+      const saved = Object.getOwnPropertyDescriptor(record, 'mirror');
+      Object.defineProperty(record, 'mirror', { configurable: true, value: { getNode: () => field } });
+      try {
+        recorder = new SessionRecorder(defaultOptions);
+        recorder.start();
+        const snapshot = (value: string) => {
+          const plugin = (record as any).mock.calls.at(-1)[0].plugins[0];
+          const node = { id: 3, tagName: 'input', attributes: { type: field.type, value } };
+          return plugin.eventProcessor({ type: 2, data: { node } });
+        };
+        snapshot('******');
+        if (mode === 'pause') recorder.pause();
+        else await recorder.stop();
+        field.type = 'text';
+        recorder.start();
+        expect(JSON.stringify(snapshot(field.value))).not.toContain('sample');
+        expect(field.value).toBe('sample');
+      } finally {
+        if (saved) Object.defineProperty(record, 'mirror', saved);
+        else Reflect.deleteProperty(record, 'mirror');
+      }
+    });
+
+    it.each(['snapshot', 'addition'])('clears stale form defaults before user plugins on %s', mode => {
+      const observed = vi.fn(event => event);
+      const plugin = { name: 'user', eventProcessor: observed, options: {} };
+      recorder = new SessionRecorder({ ...defaultOptions, rrwebConfig: {
+        privacy: { maskInputOptions: { textarea: true } }, plugins: [plugin],
+      } });
+      recorder.start();
+      const installed = (record as any).mock.calls[0][0];
+      const node = { childNodes: [
+        { id: 1, tagName: 'input', attributes: { type: 'PASSWORD', value: 'stale' } },
+        { id: 2, tagName: 'textarea', attributes: {}, childNodes: [{ textContent: 'stale' }] },
+        { id: 3, tagName: 'input', attributes: { type: 'text', value: 'public' } },
+      ] };
+      let event: any = mode === 'snapshot' ? { type: 2, data: { node } }
+        : { type: 3, data: { source: 0, adds: [{ node }] } };
+      for (const item of installed.plugins) event = item.eventProcessor(event);
+      expect(observed).toHaveBeenCalledOnce();
+      expect(JSON.stringify(observed.mock.calls)).not.toContain('stale');
+      expect(JSON.stringify(event)).toContain('public');
+    });
+
     it('plugins 应透传给 rrweb', () => {
       const mockPlugin = { name: 'test-plugin', options: {} };
       recorder = new SessionRecorder({
@@ -1893,7 +2543,9 @@ describe('SessionRecorder', () => {
 
       recorder.start();
       const recordCall = (record as any).mock.calls[0][0];
-      expect(recordCall.plugins).toEqual([mockPlugin]);
+      expect(recordCall.plugins).toHaveLength(2);
+      expect(recordCall.plugins[0].name).toBe('sigillum/form-defaults');
+      expect(recordCall.plugins[1]).toBe(mockPlugin);
     });
 
     it('recordCrossOriginIframes 应透传给 rrweb', () => {
@@ -2004,6 +2656,14 @@ describe('SessionRecorder', () => {
       recorder.start();
       const recordCall = (record as any).mock.calls[0][0];
       expect(recordCall.maskTextFn).toBe(maskFn);
+    });
+
+    it.each([undefined, true, false])('merges input masks with password setting %s', password => {
+      const maskInputOptions = Object.freeze({ email: true, password });
+      recorder = new SessionRecorder({ ...defaultOptions, rrwebConfig: { privacy: { maskInputOptions } } });
+      recorder.start();
+      expect((record as any).mock.calls[0][0].maskInputOptions)
+        .toEqual({ email: true, password: password ?? true });
     });
 
     it('默认隐私配置应只遮盖密码', () => {
@@ -3243,8 +3903,6 @@ describe('SessionRecorder', () => {
 
   describe('崩溃恢复 FullSnapshot 补充', () => {
     it('恢复 chunk 中缺少 FullSnapshot 时应从缓存中补充', async () => {
-      vi.useRealTimers();
-
       const onUpload = vi.fn().mockResolvedValue({ success: true });
 
       // 第一步：创建 recorder 并手动缓存一些包含 FullSnapshot 的事件
@@ -3318,13 +3976,11 @@ describe('SessionRecorder', () => {
 
       recorder1.destroy();
       recorder2.destroy();
-      vi.useFakeTimers();
     });
   });
 
   describe('崩溃恢复 tags/metadata 语义对齐', () => {
     it('单段恢复：tags 应为 allTags 且首段携带 metadata', async () => {
-      vi.useRealTimers();
       const onUpload = vi.fn().mockResolvedValue({ success: true });
 
       const recorder1 = new SessionRecorder({
@@ -3373,11 +4029,9 @@ describe('SessionRecorder', () => {
 
       recorder1.destroy();
       recorder2.destroy();
-      vi.useFakeTimers();
     });
 
     it('多段恢复：所有段 tags 一致，仅恢复首段携带 metadata', async () => {
-      vi.useRealTimers();
       const onUpload = vi.fn().mockResolvedValue({ success: true });
 
       const recorder1 = new SessionRecorder({
@@ -3447,7 +4101,6 @@ describe('SessionRecorder', () => {
 
       recorder1.destroy();
       recorder2.destroy();
-      vi.useFakeTimers();
     });
   });
 
@@ -3476,7 +4129,6 @@ describe('SessionRecorder', () => {
     };
 
     it('恢复段应从最后一个 FullSnapshot 重建，使 Mutation parentId 可解析', async () => {
-      vi.useRealTimers();
       const onUpload = vi.fn().mockResolvedValue({ success: true });
 
       const recorder1 = new SessionRecorder({
@@ -3546,7 +4198,6 @@ describe('SessionRecorder', () => {
 
       recorder1.destroy();
       recorder2.destroy();
-      vi.useFakeTimers();
     });
   });
 });

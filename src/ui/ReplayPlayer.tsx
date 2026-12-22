@@ -86,6 +86,8 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
+// Keep effect dependencies stable while the player updates its own controls.
+const DEFAULT_CONFIG: NonNullable<ReplayPlayerProps['config']> = {};
 const SPEED_OPTIONS = [1, 2, 4, 8];
 
 /**
@@ -108,7 +110,7 @@ const SPEED_OPTIONS = [1, 2, 4, 8];
 export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }> = ({
   data,
   fieldMapping,
-  config = {},
+  config = DEFAULT_CONFIG,
   style,
   className,
   texts: userTexts,
@@ -146,6 +148,21 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
   }, [data, fieldMapper]);
 
   const showController = config.showController !== false;
+  const {
+    speed: initialSpeed, autoPlay, skipInactive, UNSAFE_replayCanvas, pauseAnimation,
+    mouseTail, useVirtualDom, liveMode, triggerFocus, insertStyleRules, unpackFn, replayerConfig,
+  } = config;
+
+  // Updating a parent's event handlers must not restart the recording.
+  const handlers = useRef({ onPlay, onPause, onFinish });
+  useEffect(() => {
+    handlers.current = { onPlay, onPause, onFinish };
+  }, [onPlay, onPause, onFinish]);
+
+  const endDrag = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (!showController) endDrag.current?.();
+  }, [showController]);
 
   // 根据容器与录制视口尺寸，把回放 wrapper 等比缩放居中。
   const applyScale = useCallback(() => {
@@ -178,6 +195,27 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
     setPlayerLoading(true);
     setPlayerError(false);
 
+    const dispose = () => {
+      if (cancelled) return;
+      cancelled = true;
+      endDrag.current?.();
+      if (rafRef.current != null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
+      if (replayerRef.current) {
+        const current = replayerRef.current;
+        replayerRef.current = null;
+        try { current.destroy?.(); } catch { /* best effort */ }
+      }
+      if (frame) frame.innerHTML = '';
+      setPlaying(false);
+    };
+
     import('rrweb')
       .then((mod) => {
         if (cancelled || !frameRef.current) return;
@@ -189,14 +227,6 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
         ensureReplayStyles();
         frame.innerHTML = '';
 
-        const {
-          autoPlay, skipInactive,
-          UNSAFE_replayCanvas, pauseAnimation, mouseTail,
-          useVirtualDom, liveMode, triggerFocus,
-          insertStyleRules, unpackFn,
-          replayerConfig,
-        } = config;
-
         const replayerOptions: Record<string, unknown> = {
           ...(replayerConfig ?? {}),
           ...(UNSAFE_replayCanvas !== undefined && { UNSAFE_replayCanvas }),
@@ -207,7 +237,7 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
           ...(triggerFocus !== undefined && { triggerFocus }),
           ...(insertStyleRules !== undefined && { insertStyleRules }),
           ...(unpackFn !== undefined && { unpackFn }),
-          speed: config.speed || 1,
+          speed: initialSpeed || 1,
           skipInactive: skipInactive !== false,
           root: frame,
         };
@@ -218,7 +248,7 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
         const meta = replayer.getMetaData();
         setTotalTime(meta.totalTime || 0);
         setCurrentTime(0);
-        setSpeed(config.speed || 1);
+        setSpeed(initialSpeed || 1);
 
         // 初始视口尺寸：优先取 resize 事件回报，回退到录制数据 viewport。
         recordedSizeRef.current = recordingData.viewport
@@ -226,18 +256,20 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
           : { width: 1280, height: 720 };
 
         replayer.on('resize', (payload: any) => {
+          if (cancelled) return;
           if (payload && payload.width && payload.height) {
             recordedSizeRef.current = { width: payload.width, height: payload.height };
           }
           applyScale();
         });
-        replayer.on('start', () => { setPlaying(true); onPlay?.(); });
-        replayer.on('resume', () => { setPlaying(true); onPlay?.(); });
-        replayer.on('pause', () => { setPlaying(false); onPause?.(); });
+        replayer.on('start', () => { if (cancelled) return; setPlaying(true); handlers.current.onPlay?.(); });
+        replayer.on('resume', () => { if (cancelled) return; setPlaying(true); handlers.current.onPlay?.(); });
+        replayer.on('pause', () => { if (cancelled) return; setPlaying(false); handlers.current.onPause?.(); });
         replayer.on('finish', () => {
+          if (cancelled) return;
           setPlaying(false);
           setCurrentTime(meta.totalTime || 0);
-          onFinish?.();
+          handlers.current.onFinish?.();
         });
 
         applyScale();
@@ -254,29 +286,18 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
       })
       .catch(() => {
         if (!cancelled) {
+          dispose();
           setPlayerLoading(false);
           setPlayerError(true);
         }
       });
 
-    return () => {
-      cancelled = true;
-      if (rafRef.current != null) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-      if (resizeObserver) {
-        resizeObserver.disconnect();
-        resizeObserver = null;
-      }
-      if (replayerRef.current) {
-        try { replayerRef.current.destroy?.(); } catch { /* */ }
-        replayerRef.current = null;
-      }
-      if (frame) frame.innerHTML = '';
-      setPlaying(false);
-    };
-  }, [recordingData, config, applyScale, onPlay, onPause, onFinish]);
+    return dispose;
+  }, [
+    recordingData, applyScale, initialSpeed, autoPlay, skipInactive, UNSAFE_replayCanvas,
+    pauseAnimation, mouseTail, useVirtualDom, liveMode, triggerFocus, insertStyleRules,
+    unpackFn, replayerConfig,
+  ]);
 
   // 播放中用 rAF 刷新进度；getCurrentTime() 在首次 play() 前会返回巨大负值，统一 clamp 到 [0, totalTime]。
   useEffect(() => {
@@ -332,22 +353,30 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
   }, [playing, totalTime]);
 
   const handleProgressPointer = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (!totalTime) return;
-    const bar = e.currentTarget;
-    const rect = bar.getBoundingClientRect();
-    const computeOffset = (clientX: number) => {
-      const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
-      return ratio * totalTime;
+    if (!totalTime || endDrag.current) return;
+    const { left, width } = e.currentTarget.getBoundingClientRect();
+    if (!(width > 0)) return;
+    const pointer = e.pointerId;
+    const move = (x: number) => seekTo(clamp((x - left) / width, 0, 1) * totalTime);
+    const onMove = (event: PointerEvent) => {
+      if (event.pointerId === pointer) move(event.clientX);
     };
-    seekTo(computeOffset(e.clientX));
-
-    const onMove = (ev: PointerEvent) => seekTo(computeOffset(ev.clientX));
-    const onUp = () => {
+    const onEnd = (event: PointerEvent) => {
+      if (event.pointerId === pointer) release();
+    };
+    const release = () => {
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      window.removeEventListener('blur', release);
+      endDrag.current = null;
     };
+    endDrag.current = release;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+    window.addEventListener('blur', release);
+    move(e.clientX);
   }, [totalTime, seekTo]);
 
   const handleSetSpeed = useCallback((s: number) => {
@@ -375,7 +404,7 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
     return () => document.removeEventListener('fullscreenchange', onChange);
   }, []);
 
-  if (!recordingData) {
+  if (!recordingData?.events?.length) {
     return (
       <div
         className={className}
@@ -386,21 +415,6 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
         }}
       >
         {texts.noData}
-      </div>
-    );
-  }
-
-  if (playerError) {
-    return (
-      <div
-        className={className}
-        style={{
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-          width: '100%', height: '100%',
-          backgroundColor: '#fff3f3', color: '#cc0000', ...style,
-        }}
-      >
-        {texts.error}
       </div>
     );
   }
@@ -429,6 +443,12 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
       }}
     >
       <div style={{ position: 'relative', flex: 1, minHeight: 0, overflow: 'hidden', backgroundColor: '#1c1c1f' }}>
+        {/* Keep the frame mounted so a new recording can retry after setup fails. */}
+        {playerError && (
+          <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#fff3f3', color: '#cc0000' }}>
+            {texts.error}
+          </div>
+        )}
         {playerLoading && (
           <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'rgba(255,255,255,0.6)', fontSize: 14 }}>
             {texts.loading}
@@ -436,11 +456,11 @@ export const ReplayPlayer: React.FC<ReplayPlayerProps & { texts?: PlayerTexts }>
         )}
         <div
           ref={frameRef}
-          style={{ width: '100%', height: '100%', visibility: playerLoading ? 'hidden' : 'visible' }}
+          style={{ width: '100%', height: '100%', visibility: playerLoading || playerError ? 'hidden' : 'visible' }}
         />
       </div>
 
-      {showController && !playerLoading && (
+      {showController && !playerLoading && !playerError && (
         <div
           style={{
             position: 'relative',

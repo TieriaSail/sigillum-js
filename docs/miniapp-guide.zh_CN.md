@@ -92,6 +92,8 @@ createMiniAppRecorder({
 });
 ```
 
+微信和 Taro 都可设置 `monitoring: { capture: { pageLifecycle: false } }`。该设置会关闭 `page_enter`、`page_leave`、自动页面参数采集及页面隐藏时的滚动深度汇总。应用前后台切换与手动上报仍有效，交互事件也可能带有页面路径。宿主未提供取消监听接口时，同一份 SDK 对同一宿主的每种前后台事件只注册一次监听。
+
 ## 微信原生小程序
 
 声明式埋点模式：在事件处理函数中调用 `sigillum.track()`。
@@ -105,6 +107,7 @@ import { createMiniAppRecorder } from 'sigillum-js/miniapp';
 App({
   onLaunch() {
     const recorder = createMiniAppRecorder({
+      maskInputs: true,
       monitoring: { preset: 'standard' },
       onUpload: async (data) => {
         const res = await new Promise((resolve, reject) => {
@@ -198,6 +201,7 @@ import { createTaroRecorder } from 'sigillum-js/miniapp/taro';
 import Taro from '@tarojs/taro';
 
 const recorder = createTaroRecorder({
+  maskInputs: true,
   autoCapture: true,
   appVersion: '1.0.0',
   monitoring: { preset: 'standard' },
@@ -244,6 +248,23 @@ getTaroSigillum()?.trackEvent({
   data: { name: 'add_to_cart', payload: { productId: '123' } },
 });
 ```
+
+## 暂停与切换账号
+
+微信和 Taro 仅在 SDK 因退后台而暂停时自动恢复。手动调用 `pause()` 后，即使在后台再次调用，回到前台也要显式 `resume()`。录制中调用 `identify()` 只追加一条身份事件。请为不同账号分别创建会话，并在切换期间阻止其他代码重新启动录制。
+
+```js
+async function switchAccount(recorder, changeCredentials, nextUserId) {
+  await recorder.stop()
+  await changeCredentials()
+  recorder.start()
+  recorder.identify(nextUserId)
+}
+```
+
+`stop()` 等待本次结束流程，其返回值不表示服务端已确认。用 `onError` 处理失败，按需在切换前保存或重试。需要分段时同时提供 `chunkedUpload: { enabled: true }` 和 `onChunkUpload`，按 `sessionId` 与 `chunkIndex` 去重。只需要分段时省略 `onUpload`，否则结束时还会发送完整录像。小程序进程重启不会自动恢复内存中的待上传段。
+
+仅传入可 JSON 序列化的事件。录制器保存快照，修改回调参数或导出结果不会改写待上传内容。循环引用等导致序列化失败时跳过这一条并调用 `onError`。
 
 ## Web 端回放
 
@@ -328,7 +349,7 @@ player.play();
 
 ### `sigillum-js/miniapp/taro`
 
-包含上述所有 API，另有：
+Taro 共用生命周期和查询方法。手动埋点使用 `trackEvent`，微信原生使用 `track`。
 
 | API | 说明 |
 |-----|------|
@@ -356,9 +377,9 @@ player.play();
 | `monitoring.throttle` | `ThrottleConfig` | — | 覆盖节流间隔（ms） |
 | `monitoring.scrollDepth` | `boolean` | 预设默认值 | 是否追踪页面最大滚动深度 |
 | `monitoring.rules` | `ActionRule[]` | `[]` | 自定义行为规则 |
-| `monitoring.eventFilter` | `function` | — | 全局事件过滤器 |
-| `onUpload` | `function` | — | 统一上传回调（处理定时分段、最终上传和崩溃恢复） |
-| `onChunkUpload` | `function` | — | **已废弃** — 请使用 `onUpload` 代替，将在下一个大版本移除 |
+| `monitoring.eventFilter` | `function` | — | 适配器交互过滤器，接收脱敏前的事件 |
+| `onUpload` | `function` | — | 结束时接收完整录像信封 |
+| `onChunkUpload` | `function` | — | 启用分段上传后接收增量及最终段 |
 | `chunkedUpload.enabled` | `boolean` | `false` | 启用分段上传 |
 | `chunkedUpload.interval` | `number` | `60000` | 分段间隔（ms） |
 | `maskInputs` | `boolean` | `false` | 遮蔽输入值（参见[隐私保护](#隐私保护)） |
@@ -371,7 +392,7 @@ player.play();
 
 ## 隐私保护
 
-Web（rrweb）和小程序 SDK 默认**均不启用输入脱敏**（`maskInputs: false` / `maskAllInputs: false`）。这意味着用户输入值（文本框、搜索框等）默认以明文录制。
+Web 默认遮盖密码，增加其他输入类型时仍保留这项默认设置。兼容旧版时请明确写上 `password: true`。其他 Web 输入和小程序输入可能以明文录制。小程序 `maskInputs` 和 Web `maskAllInputs` 均默认为 `false`。
 
 > **重要**：如果您的应用涉及敏感数据（密码、手机号、身份证号、支付信息、医疗记录等），**必须**在上线前启用输入脱敏。
 
@@ -379,7 +400,7 @@ Web（rrweb）和小程序 SDK 默认**均不启用输入脱敏**（`maskInputs:
 
 ```javascript
 createMiniAppRecorder({
-  maskInputs: true,   // 遮蔽所有输入值
+  maskInputs: true,   // 遮蔽下文列出的值字段
   // ...
 });
 ```
@@ -389,7 +410,7 @@ createMiniAppRecorder({
 - 非字符串、非空值（数字、布尔值） → 替换为 `"***"`
 - `null` / `undefined` → 保持原样
 
-脱敏在 `captureEvent` 内同步完成 — 原始值永远不会进入事件缓冲区或离开设备。
+遮蔽范围包括 `input.data.value` 和 `submit`、`change`、`confirm` 自定义事件的 `data.payload.value`。表单对象整体替换为 `"***"`。适配器在遮蔽前将独立副本交给 `monitoring.eventFilter`，修改副本不会改写宿主表单。返回 `false` 或抛错时，不记录该事件，也不使用它计算派生数据。拒绝的滚动不会进入 `scroll_depth`，深度汇总事件也可单独过滤。开启触摸采集时，任一端点被拒绝便不生成滑动。关闭触摸采集时，请直接过滤 `swipe` 或关闭 `capture.swipe`。Taro 手动调用 `trackEvent` 不经过适配器过滤器。页面参数、dataset、文本、用户属性和其他自定义字段仍需业务自行筛选。
 
 ### Web（rrweb）
 
@@ -513,7 +534,7 @@ import { ReplayRouter } from 'sigillum-js/ui';
 - 非字符串非 null 值（数字、布尔等）→ `"***"`
 - `null` / `undefined` → 保持原值
 
-脱敏在 `captureEvent` 内同步执行，原始值不会进入事件缓冲区。
+字段范围见[隐私保护](#隐私保护)。
 
 **Q: full 模式下滚动事件太多怎么办？**
 full 模式的 scroll 节流默认为 100ms（最多 10 次/秒）。可通过 `monitoring.throttle.scroll` 覆盖，如设为 500ms 降低频率。详见上方"节流间隔"章节。

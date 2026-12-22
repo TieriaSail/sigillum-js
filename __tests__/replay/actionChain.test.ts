@@ -342,3 +342,12 @@ describe('getActionChainCSS', () => {
     expect(css).toContain('active');
   });
 });
+
+it('renders session and platform labels as text in the HTML export', () => {
+  const chain = buildActionChain(makeData([{ type: 'tap', timestamp: 1, data: {} }]));
+  chain.sessionId = 'A <B> & C';
+  chain.platform = 'Test & <dev>';
+  const html = renderActionChainHTML(chain);
+  expect(html).toContain('A &lt;B&gt; &amp; C');
+  expect(html).toContain('Test &amp; &lt;dev&gt;');
+});

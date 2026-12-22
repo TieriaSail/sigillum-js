@@ -32,6 +32,16 @@ describe('SessionManager', () => {
     manager = new SessionManager(options);
   });
 
+  it.each(['full', 'segment'])('reports unprintable failure for %s upload without rejecting', async mode => {
+    const onError = vi.fn();
+    const fail = async () => { throw Object.create(null); };
+    manager = new SessionManager({ maxRetries: 0, onUpload: fail, onChunkUpload: fail, onError });
+    manager.initSession({ platform: 'wechat', sdkVersion: 'test' });
+    if (mode === 'full') await manager.upload(makeEvents(1), makeSummary());
+    else await manager.uploadChunk(makeEvents(1), makeSummary(), true);
+    expect(onError).toHaveBeenCalledWith(expect.any(Error));
+  });
+
   describe('initSession', () => {
     it('应生成唯一的 sessionId', () => {
       const id1 = manager.initSession({ platform: 'wechat', sdkVersion: '2.0.0-beta.1' });
@@ -285,4 +295,37 @@ it('reuses a failed final segment without allocating a second end marker', async
   expect(send).toHaveBeenCalledTimes(2);
   expect(send.mock.calls[1][0]).toEqual(send.mock.calls[0][0]);
   expect(manager.getChunkIndex()).toBe(1);
+});
+
+describe('delivery boundaries', () => {
+  it.each([['false'], [1], [{}], [[]]])('does not advance the miniapp cursor for %j', async success => {
+    const onError = vi.fn();
+    const send = vi.fn().mockResolvedValueOnce({ success }).mockResolvedValue({ success: true });
+    const manager = new SessionManager({ onChunkUpload: send, onError, maxRetries: 0 });
+    manager.initSession({ platform: 'wechat', sdkVersion: '1' });
+    const events = makeEvents(2);
+    await manager.uploadChunk(events, makeSummary(), false);
+    expect(manager.getChunkIndex()).toBe(0);
+    expect(onError).toHaveBeenCalledOnce();
+    await manager.uploadChunk(events, makeSummary(), true);
+    expect(send.mock.calls[0][0]).toEqual(send.mock.calls[1][0]);
+    expect(send.mock.calls[2][0]).toMatchObject({ chunkIndex: 1, isFinal: true, events: [] });
+    expect(manager.getChunkIndex()).toBe(2);
+  });
+
+  it('handles malformed full upload results and retry flags without accidental retries', async () => {
+    vi.useFakeTimers();
+    try {
+      const onError = vi.fn();
+      const send = vi.fn().mockResolvedValueOnce({ success: 'false' }).mockResolvedValue({ success: false, shouldRetry: 'false' });
+      const manager = new SessionManager({ onUpload: send, onError, maxRetries: 2 });
+      manager.initSession({ platform: 'taro', sdkVersion: '1' });
+      await manager.upload(makeEvents(1), makeSummary());
+      const second = manager.upload(makeEvents(1), makeSummary());
+      await vi.advanceTimersByTimeAsync(4000);
+      await second;
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(onError).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
 });

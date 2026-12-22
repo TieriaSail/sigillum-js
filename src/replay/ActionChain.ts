@@ -194,7 +194,9 @@ export function buildActionChain(
   options?: BuildActionChainOptions,
 ): ActionChain {
   const events = [...data.events].sort((a, b) => a.timestamp - b.timestamp);
-  const startTime = events.length > 0 ? events[0].timestamp : data.startTime;
+  const startTime = events[0]?.timestamp ?? data.startTime ?? 0;
+  const endTime = data.endTime ?? events[events.length - 1]?.timestamp ?? startTime;
+  const duration = data.duration ?? Math.max(0, endTime - startTime);
   const actions: ActionNode[] = [];
   let currentPage = '';
   let lastInputTarget = '';
@@ -214,7 +216,7 @@ export function buildActionChain(
     errorCount: 0,
     maxScrollDepth: 0,
     avgPageDuration: 0,
-    duration: data.duration,
+    duration,
   };
 
   for (const event of events) {
@@ -527,11 +529,11 @@ export function buildActionChain(
   stats.avgPageDuration = pagesWithDuration > 0 ? Math.round(totalPageDuration / pagesWithDuration) : 0;
 
   return {
-    sessionId: data.sessionId,
-    platform: data.metadata?.platform || '?',
+    sessionId: typeof data.sessionId === 'string' ? data.sessionId : '?',
+    platform: typeof data.metadata?.platform === 'string' ? data.metadata.platform : '?',
     startTime,
-    endTime: data.endTime,
-    duration: data.duration,
+    endTime,
+    duration,
     actions,
     pageGroups,
     stats,
@@ -692,7 +694,7 @@ export function renderActionChainHTML(chain: ActionChain): string {
 <div class="sigillum-action-chain" style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#fff;border:1px solid #e0e0e0;border-radius:8px;overflow:hidden;">
   <div style="padding:12px 16px;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);color:#fff;">
     <div style="font-size:15px;font-weight:600;">用户行为链</div>
-    <div style="font-size:11px;opacity:0.85;margin-top:2px;">${chain.platform} · ${chain.sessionId.slice(0, 16)}… · ${formatTime(chain.duration)}</div>
+    <div style="font-size:11px;opacity:0.85;margin-top:2px;">${escapeHtml(chain.platform)} · ${escapeHtml(chain.sessionId.slice(0, 16))}… · ${formatTime(chain.duration)}</div>
   </div>
   ${statsHtml}
   <div style="max-height:600px;overflow-y:auto;">

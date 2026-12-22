@@ -10,12 +10,12 @@ import { getRecorder } from 'sigillum-js';
 
 const recorder = getRecorder({
   onUpload: async (data) => {
-    await fetch('/api/recordings', {
+    const response = await fetch('/api/recordings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    return { success: true };
+    return { success: response.ok, shouldRetry: response.status >= 500 };
   },
 });
 
@@ -31,25 +31,12 @@ recorder.start();
 import { getRecorder } from 'sigillum-js';
 
 const recorder = getRecorder({
-  fieldMapping: [
-    ['sessionId', 'id'],
-    ['events', 'content', JSON.stringify, JSON.parse],
-    ['startTime', 'start_at'],
-    ['endTime', 'end_at'],
-    ['duration', 'duration_ms'],
-    ['url', 'page_url'],
-  ],
-  beforeUpload: (data) => ({
-    ...data,
-    user_id: 'current-user-id',
-    created_at: new Date().toISOString(),
-  }),
-  onUpload: async (data) => {
-    // data 已经是后端结构: { id, content, start_at, ... }
+  beforeUpload: chunk => ({ ...chunk, client: 'web' }),
+  onUpload: async ({ sessionId, events, ...rest }) => {
     const res = await fetch('/api/recordings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
+      body: JSON.stringify({ ...rest, id: sessionId, content: JSON.stringify(events) }),
     });
     return { success: res.ok };
   },
@@ -110,11 +97,11 @@ import { getRecorder, resetRecorder } from 'sigillum-js';
 
 const recorder = getRecorder({
   onUpload: async (data) => {
-    await fetch('/api/recordings', {
+    const response = await fetch('/api/recordings', {
       method: 'POST',
       body: JSON.stringify(data),
     });
-    return { success: true };
+    return { success: response.ok, shouldRetry: response.status >= 500 };
   },
 });
 
@@ -139,7 +126,7 @@ document.getElementById('resumeBtn').addEventListener('click', () => {
 // 停止按钮（停止并上传）
 document.getElementById('stopBtn').addEventListener('click', async () => {
   await recorder.stop();
-  console.log('录制已停止并上传');
+  console.log('录制已停止，请以服务端回执确认上传结果');
 });
 
 // 显示状态
@@ -156,11 +143,13 @@ setInterval(() => {
 /*
 import { getRecorder } from 'sigillum-js';
 
+// 使用稳定的采样结果。启用条件也用于判断能否自动补传历史缓存。
+const sampled = Math.random() < 0.1;
 const recorder = getRecorder({
   // 只录制 VIP 用户，或 10% 的普通用户
   enabled: () => {
     const isVIP = localStorage.getItem('isVIP') === 'true';
-    return isVIP || Math.random() < 0.1;
+    return isVIP || sampled;
   },
 
   // 不兼容时的回调
@@ -169,11 +158,11 @@ const recorder = getRecorder({
   },
 
   onUpload: async (data) => {
-    await fetch('/api/recordings', {
+    const response = await fetch('/api/recordings', {
       method: 'POST',
       body: JSON.stringify(data),
     });
-    return { success: true };
+    return { success: response.ok, shouldRetry: response.status >= 500 };
   },
 });
 
@@ -188,22 +177,16 @@ import { getRecorder } from 'sigillum-js';
 const isProd = location.hostname !== 'localhost';
 
 const recorder = getRecorder({
-  enabled: () => !isProd || Math.random() < 0.1,
-
-  fieldMapping: [
-    ['sessionId', 'id'],
-    ['events', 'content', JSON.stringify, JSON.parse],
-    ['startTime', 'start_at'],
-    ['endTime', 'end_at'],
-    ['duration', 'duration_ms'],
-  ],
+  enabled: !isProd || Math.random() < 0.1,
 
   rrwebConfig: {
     recordMouseMove: true,
     mouseMoveInterval: isProd ? 100 : 50,
     recordCanvas: false,
     privacy: {
-      maskInputOptions: { password: true },
+      // 显式保留密码遮盖，便于应用同时兼容旧版。
+      maskInputOptions: { password: true, email: true },
+      blockSelector: '[data-private-form]',
       maskTextSelector: '.sensitive',
     },
   },

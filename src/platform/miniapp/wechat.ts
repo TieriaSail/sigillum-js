@@ -20,7 +20,7 @@ import type { TrackEvent, MonitoringConfig } from '../../core/types';
 import type { MiniAppEventObject, MiniAppPageInstance } from './types';
 import { extractEventTarget, extractTapPosition } from './types';
 import { resolveMonitoringConfig, type ResolvedMonitoringConfig } from '../../core/presets';
-import { observeMethod, ThrottleManager, ScrollDepthTracker, computeScrollDirection, detectSwipe } from './shared';
+import { interactionHandler, listenApp, observeMethod, ThrottleManager, ScrollDepthTracker, computeScrollDirection, detectSwipe } from './shared';
 
 declare const wx: any;
 declare function getCurrentPages(): any[];
@@ -47,8 +47,6 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
   private pageShowCallbacks: Array<(page: PageInfo) => void> = [];
   private pageHideCallbacks: Array<(page: PageInfo) => void> = [];
   private routeChangeCallbacks: Array<(from: PageInfo, to: PageInfo) => void> = [];
-  private appHideCallbacks: Array<() => void> = [];
-  private appShowCallbacks: Array<() => void> = [];
 
   private lastPagePath = '';
   private releasePage?: () => void;
@@ -174,23 +172,11 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
   }
 
   onAppHide(callback: () => void): Unsubscribe {
-    this.appHideCallbacks.push(callback);
-    const handler = () => callback();
-    wx.onAppHide?.(handler);
-    return () => {
-      this.appHideCallbacks = this.appHideCallbacks.filter(cb => cb !== callback);
-      wx.offAppHide?.(handler);
-    };
+    return listenApp(typeof wx === 'undefined' ? undefined : wx, 'Hide', callback);
   }
 
   onAppShow(callback: () => void): Unsubscribe {
-    this.appShowCallbacks.push(callback);
-    const handler = () => callback();
-    wx.onAppShow?.(handler);
-    return () => {
-      this.appShowCallbacks = this.appShowCallbacks.filter(cb => cb !== callback);
-      wx.offAppShow?.(handler);
-    };
+    return listenApp(typeof wx === 'undefined' ? undefined : wx, 'Show', callback);
   }
 
   getCurrentPage(): PageInfo {
@@ -243,23 +229,26 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
     let active = false;
     const self = this;
 
-    const filteredHandler = (event: TrackEvent) => {
-      try {
-        if (self.monitoringConfig.eventFilter && !self.monitoringConfig.eventFilter(event)) return;
-        handler(event);
-      } catch {
-        // SDK errors must never break the host app's event handling
-      }
-    };
+    let generation = 0;
 
     const interceptor: MiniAppEventInterceptor = {
       start() { active = true; },
-      stop() { active = false; },
+      stop() {
+        active = false;
+        generation++;
+        self.lastPagePath = '';
+        self.lastScrollTop = self.lastScrollLeft = 0;
+        self.touchStartState = null;
+        self.scrollDepthTracker = new ScrollDepthTracker();
+        self.throttle = new ThrottleManager();
+      },
       track(type: string, e: MiniAppEventObject) {
         if (!active) return;
+        const id = generation;
+        const filteredHandler = interactionHandler(self.monitoringConfig, () => id === generation, handler);
 
         const cfg = self.monitoringConfig.capture;
-        const page = self.getCurrentPage().path;
+        const page = getPagePath(getCurrentWxPage());
         const target = extractEventTarget(e);
         const timestamp = Date.now();
 
@@ -297,20 +286,14 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
           }
           case 'scroll': {
             if (!cfg.scroll) return;
-            if (self.throttle.isThrottled('scroll', self.monitoringConfig.throttle.scroll)) return;
+            if (self.throttle.isThrottled('scroll', self.monitoringConfig.throttle.scroll, false)) return;
             const scrollTop = e.detail?.scrollTop ?? 0;
             const scrollLeft = e.detail?.scrollLeft ?? 0;
 
             const direction = computeScrollDirection(scrollTop, scrollLeft, self.lastScrollTop, self.lastScrollLeft);
-            self.lastScrollTop = scrollTop;
-            self.lastScrollLeft = scrollLeft;
 
             const scrollHeight: number | undefined = typeof e.detail?.scrollHeight === 'number' ? e.detail.scrollHeight : undefined;
             const viewportHeight = self.getViewportSize().height;
-
-            if (self.monitoringConfig.scrollDepth && scrollHeight) {
-              self.scrollDepthTracker.update(page, scrollTop, scrollHeight, viewportHeight);
-            }
 
             filteredHandler({
               type: 'scroll',
@@ -323,12 +306,22 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
                 ...(scrollHeight != null ? { scrollHeight } : {}),
                 ...(viewportHeight ? { viewportHeight } : {}),
               },
+            }, data => {
+              const { scrollTop, scrollLeft, scrollHeight, viewportHeight } = data;
+              self.throttle.isThrottled('scroll', self.monitoringConfig.throttle.scroll);
+              if (typeof scrollTop === 'number') self.lastScrollTop = scrollTop;
+              if (typeof scrollLeft === 'number') self.lastScrollLeft = scrollLeft;
+              if (self.monitoringConfig.capture.pageLifecycle && self.monitoringConfig.scrollDepth &&
+                  typeof scrollTop === 'number' && typeof scrollHeight === 'number' && data.page === page) {
+                self.scrollDepthTracker.update(page, scrollTop, scrollHeight,
+                  typeof viewportHeight === 'number' ? viewportHeight : 0);
+              }
             });
             break;
           }
           case 'touchstart': {
             const pos = extractTapPosition(e);
-            self.touchStartState = { x: pos.x, y: pos.y, timestamp };
+            self.touchStartState = cfg.swipe && !cfg.touch ? { x: pos.x, y: pos.y, timestamp } : null;
 
             if (cfg.touch) {
               const touches = (e as any).touches;
@@ -336,6 +329,10 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
                 type: 'touch_start',
                 timestamp,
                 data: { x: pos.x, y: pos.y, target, page, touchCount: touches?.length ?? 1 },
+              }, ({ x, y }) => {
+                if (cfg.swipe && typeof x === 'number' && typeof y === 'number') {
+                  self.touchStartState = { x, y, timestamp };
+                }
               });
             }
             break;
@@ -356,18 +353,22 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
             break;
           }
           case 'touchend': {
+            const start = self.touchStartState;
+            self.touchStartState = null;
             const endPos = extractTapPosition(e);
 
             if (cfg.touch) {
-              filteredHandler({
+              if (!filteredHandler({
                 type: 'touch_end',
                 timestamp,
                 data: { x: endPos.x, y: endPos.y, target, page, touchCount: 0 },
-              });
+              }, ({ x, y }) => {
+                endPos.x = typeof x === 'number' ? x : NaN;
+                endPos.y = typeof y === 'number' ? y : NaN;
+              })) return;
             }
 
-            if (cfg.swipe && self.touchStartState) {
-              const start = self.touchStartState;
+            if (cfg.swipe && start && Number.isFinite(endPos.x) && Number.isFinite(endPos.y)) {
               const swipe = detectSwipe(start.x, start.y, start.timestamp, endPos.x, endPos.y, timestamp);
               if (swipe) {
                 filteredHandler({
@@ -385,10 +386,10 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
               }
             }
 
-            self.touchStartState = null;
             break;
           }
           case 'touchcancel': {
+            self.touchStartState = null;
             if (cfg.touch) {
               filteredHandler({
                 type: 'touch_end',
@@ -396,7 +397,6 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
                 data: { x: 0, y: 0, target, page, touchCount: 0 },
               });
             }
-            self.touchStartState = null;
             break;
           }
           default: {
@@ -420,8 +420,6 @@ export class WechatAdapter implements MiniAppPlatformAdapter {
     this.pageShowCallbacks = [];
     this.pageHideCallbacks = [];
     this.routeChangeCallbacks = [];
-    this.appHideCallbacks = [];
-    this.appShowCallbacks = [];
   }
 
 }

@@ -205,3 +205,98 @@ describe('TimelinePlayer', () => {
     });
   });
 });
+
+describe('TimelinePlayer callback lifetime', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it.each(['pause', 'destroy'] as const)('respects %s inside a batch of due events', command => {
+    const events = makeEvents(3, 10).map(event => ({ ...event, timestamp: 10 }));
+    const seen: number[] = [];
+    const progress = vi.fn();
+    const player = new TimelinePlayer({ events, onProgress: progress, onEvent(_, index) {
+      seen.push(index);
+      if (index === 0) player[command]();
+    } });
+    player.play();
+    expect(seen).toEqual([0]);
+    expect(player.getStatus()).toBe(command === 'pause' ? 'paused' : 'idle');
+    expect(progress).not.toHaveBeenCalled();
+    if (command === 'pause') {
+      player.play();
+      expect(seen).toEqual([0, 1, 2]);
+    }
+    player.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not complete a destroyed player after its final progress notification', () => {
+    const player = new TimelinePlayer({ events: makeEvents(1), onProgress: () => player.destroy() });
+    player.play();
+    expect(player.getStatus()).toBe('idle');
+  });
+
+  it('does not leak an extra animation frame after a seek in onEvent', () => {
+    const seen: number[] = [];
+    const player = new TimelinePlayer({ events: makeEvents(4), onEvent(_, index) {
+      seen.push(index);
+      if (index === 0) player.seekTo(1000);
+    } });
+    player.play();
+    vi.advanceTimersByTime(1040);
+    player.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(seen).toEqual([0, 1, 2]);
+  });
+
+  it('keeps a pre-play seek at the same time across speed changes and ignores NaN', () => {
+    const player = new TimelinePlayer({ events: makeEvents(4) });
+    player.seekTo(1000);
+    player.setSpeed(2);
+    player.play();
+    expect(player.getCurrentTime()).toBe(1000);
+    player.seekTo(Number.NaN);
+    expect(player.getCurrentTime()).toBe(1000);
+    player.destroy();
+  });
+
+  it('does not recursively dispatch when a paused progress callback reflects the position', () => {
+    let calls = 0;
+    const player = new TimelinePlayer({ events: makeEvents(3), onProgress(time) {
+      if (player.getStatus() === 'paused' && ++calls < 3) player.seekTo(time);
+    } });
+    player.play();
+    player.pause();
+    player.seekTo(500);
+    expect(calls).toBe(1);
+    expect(player.getCurrentTime()).toBe(500);
+    player.destroy();
+  });
+
+  it('finishes exactly once when a linked control reflects playback progress', () => {
+    const seen: number[] = [];
+    const player = new TimelinePlayer({
+      events: makeEvents(2),
+      onEvent: (_, index) => seen.push(index),
+      onProgress: time => player.seekTo(time),
+    });
+    player.play();
+    vi.advanceTimersByTime(1100);
+    expect(player.getStatus()).toBe('finished');
+    expect(seen).toEqual([0, 1]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('starts from the beginning after destroy and play', () => {
+    const seen: number[] = [];
+    const player = new TimelinePlayer({ events: makeEvents(3), onEvent: (_, index) => seen.push(index) });
+    player.play();
+    vi.advanceTimersByTime(1200);
+    player.pause();
+    player.destroy();
+    player.play();
+    expect(player.getCurrentTime()).toBe(0);
+    expect(seen).toEqual([0, 1, 0]);
+    player.destroy();
+  });
+});

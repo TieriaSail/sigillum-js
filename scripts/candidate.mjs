@@ -12,7 +12,7 @@ const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex'
 export const output = resolve('.release-candidate');
 export const archive = join(output, 'package.tgz');
 export const engines = ['chromium', 'firefox', 'webkit'];
-export const scenarios = ['start-stop', 'retry', 'two-tab-cache'];
+export const scenarios = ['start-stop', 'retry', 'two-tab-cache', 'ui-replay', 'action-replay'];
 const ci = process.env.GITHUB_ACTIONS === 'true';
 
 export function route(version, tag, branch, commit, tip) {

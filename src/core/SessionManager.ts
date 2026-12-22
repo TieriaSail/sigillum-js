@@ -16,6 +16,7 @@ import type {
 import { SIGILLUM_SCHEMA_VERSION } from './types';
 import { SDK_VERSION } from '../version';
 
+import { diagnosticError, uploadDecision } from '../uploadResult';
 import { copyChunk } from '../copyChunk';
 
 interface Segment {
@@ -106,15 +107,16 @@ export class SessionManager {
       try {
         const result = await fn();
         if (state !== this.chunks) return false;
-        if (result.success) return true;
-        lastError = new Error('Upload failed');
-        if (!result.shouldRetry) {
+        const decision = uploadDecision(result);
+        if (decision === 'confirmed') return true;
+        lastError = new Error(decision === 'invalid' ? 'Invalid upload result' : 'Upload failed');
+        if (decision !== 'retry') {
           this.safeOnError(lastError);
           return false;
         }
       } catch (error) {
         if (state !== this.chunks) return false;
-        lastError = error instanceof Error ? error : new Error(String(error));
+        lastError = diagnosticError(error);
         if (retries >= maxRetries) {
           this.safeOnError(lastError);
           return false;
@@ -184,7 +186,7 @@ export class SessionManager {
         state.sealed = isFinal;
         state.reserved = Math.max(state.reserved, events.length);
       } catch (error) {
-        this.safeOnError(error instanceof Error ? error : new Error(String(error)));
+        this.safeOnError(diagnosticError(error));
         return;
       }
     }

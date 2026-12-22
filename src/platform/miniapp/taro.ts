@@ -28,7 +28,7 @@ import type {
 } from '../types';
 import type { TrackEvent, MonitoringConfig } from '../../core/types';
 import { resolveMonitoringConfig, type ResolvedMonitoringConfig } from '../../core/presets';
-import { observeMethod, ThrottleManager, ScrollDepthTracker, computeScrollDirection, detectSwipe } from './shared';
+import { interactionHandler, listenApp, observeMethod, ThrottleManager, ScrollDepthTracker, computeScrollDirection, detectSwipe } from './shared';
 
 declare const wx: any;
 declare const my: any;
@@ -93,7 +93,6 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
   private pageShowCallbacks: Array<(page: PageInfo) => void> = [];
   private pageHideCallbacks: Array<(page: PageInfo) => void> = [];
   private routeChangeCallbacks: Array<(from: PageInfo, to: PageInfo) => void> = [];
-  private appHideCallbacks: Array<() => void> = [];
 
   private lastPagePath = '';
   private taroInstance: any = null;
@@ -107,11 +106,10 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
   private lastScrollLeft = 0;
   private scrollDepthTracker = new ScrollDepthTracker();
 
-  private touchStartState: { x: number; y: number; timestamp: number; target: any; element: TaroElementLike | null } | null = null;
+  private touchStartState: { x: number; y: number; timestamp: number } | null = null;
 
   private throttle = new ThrottleManager();
 
-  private routerListenerAttached = false;
   private routerListenerFn: (() => void) | null = null;
 
   constructor(deps?: { runtime?: any; taro?: any; nativeApi?: any; monitoring?: MonitoringConfig }) {
@@ -161,20 +159,24 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
   };
 
   getCurrentPage(): PageInfo {
+    return this.readPage(true);
+  }
+
+  private readPage(includeQuery: boolean): PageInfo {
     try {
       const Taro = this.taroInstance;
       if (Taro?.getCurrentInstance) {
         const inst = Taro.getCurrentInstance();
         const router = inst?.router;
         if (router) {
-          return { path: router.path || '', query: router.params };
+          return { path: router.path || '', query: includeQuery ? router.params : undefined };
         }
       }
       // fallback to native getCurrentPages
       const pages = getCurrentPages?.();
       if (pages?.length > 0) {
         const page = pages[pages.length - 1] as any;
-        return { path: page.route || page.__route__ || '', query: page.options };
+        return { path: page.route || page.__route__ || '', query: includeQuery ? page.options : undefined };
       }
     } catch {
       // silent
@@ -188,18 +190,20 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
    * regardless of which one the consumer subscribes to first.
    */
   private ensureRouterListener(): void {
-    if (this.routerListenerAttached) return;
+    if (this.routerListenerFn) return;
     const Taro = this.taroInstance;
     if (!Taro?.eventCenter) return;
 
-    this.routerListenerAttached = true;
-    this.routerListenerFn = () => {
+    const listener = () => {
+      if (this.routerListenerFn !== listener) return;
       try {
         const page = this.getCurrentPage();
         if (this.lastPagePath && this.lastPagePath !== page.path) {
           const from: PageInfo = { path: this.lastPagePath };
           this.pageHideCallbacks.forEach(cb => cb(from));
+          if (this.routerListenerFn !== listener) return;
           this.routeChangeCallbacks.forEach(cb => cb(from, page));
+          if (this.routerListenerFn !== listener) return;
           this.lastScrollTop = 0;
           this.lastScrollLeft = 0;
           this.touchStartState = null;
@@ -210,16 +214,26 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
         // SDK errors must never break Taro's router event dispatch
       }
     };
-    Taro.eventCenter.on('__taroRouterChange', this.routerListenerFn);
+    this.routerListenerFn = listener;
+    try { Taro.eventCenter.on('__taroRouterChange', listener); }
+    catch (error) {
+      this.releaseRouterListener();
+      throw error;
+    }
+  }
+
+  private releaseRouterListener(): void {
+    const listener = this.routerListenerFn;
+    this.routerListenerFn = null;
+    this.lastPagePath = '';
+    if (!listener) return;
+    try { this.taroInstance?.eventCenter?.off?.('__taroRouterChange', listener); }
+    catch { /* detached callbacks are inert even without host support */ }
   }
 
   private releaseIfIdle(): void {
     if (this.pageShowCallbacks.length || this.pageHideCallbacks.length || this.routeChangeCallbacks.length) return;
-    if (this.routerListenerFn) {
-      this.taroInstance?.eventCenter?.off?.('__taroRouterChange', this.routerListenerFn);
-      this.routerListenerAttached = false;
-      this.routerListenerFn = null;
-    }
+    this.releaseRouterListener();
   }
 
   onPageShow(callback: (page: PageInfo) => void): Unsubscribe {
@@ -250,21 +264,11 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
   }
 
   onAppHide(callback: () => void): Unsubscribe {
-    this.appHideCallbacks.push(callback);
-    const handler = () => callback();
-    this.nativeApi?.onAppHide?.(handler);
-    return () => {
-      this.appHideCallbacks = this.appHideCallbacks.filter(cb => cb !== callback);
-      this.nativeApi?.offAppHide?.(handler);
-    };
+    return listenApp(this.nativeApi, 'Hide', callback);
   }
 
   onAppShow(callback: () => void): Unsubscribe {
-    const handler = () => callback();
-    this.nativeApi?.onAppShow?.(handler);
-    return () => {
-      this.nativeApi?.offAppShow?.(handler);
-    };
+    return listenApp(this.nativeApi, 'Show', callback);
   }
 
   getSystemInfo(): Record<string, unknown> {
@@ -313,19 +317,14 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
     let releaseDispatch: (() => void) | undefined;
     const self = this;
 
-    const filteredHandler = (event: TrackEvent) => {
-      try {
-        if (self.monitoringConfig.eventFilter && !self.monitoringConfig.eventFilter(event)) return;
-        handler(event);
-      } catch {
-        // SDK errors must never break the host app's event handling
-      }
-    };
+    let generation = 0;
 
     return {
       start() {
         const proto = self.getRuntime()?.TaroElement?.prototype;
         if (!proto || releaseDispatch) return;
+        const id = generation;
+        const filteredHandler = interactionHandler(self.monitoringConfig, () => id === generation, handler);
         releaseDispatch = observeMethod(proto, 'dispatchEvent', (receiver, event) => {
           const eventType = event?.type;
           if (eventType && isUserInteraction(eventType)) {
@@ -335,6 +334,12 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
       },
 
       stop() {
+        generation++;
+        self.lastPagePath = '';
+        self.lastScrollTop = self.lastScrollLeft = 0;
+        self.touchStartState = null;
+        self.scrollDepthTracker = new ScrollDepthTracker();
+        self.throttle = new ThrottleManager();
         releaseDispatch?.();
         releaseDispatch = undefined;
       },
@@ -362,13 +367,13 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
   }
 
   private processAutoEvent(
-    handler: (event: TrackEvent) => void,
+    handler: ReturnType<typeof interactionHandler>,
     eventName: string,
     eventObj: any,
     element: TaroElementLike,
   ): void {
     const cfg = this.monitoringConfig.capture;
-    const page = this.getCurrentPage().path;
+    const page = this.readPage(false).path;
     const timestamp = Date.now();
     const target = {
       id: element.uid || undefined,
@@ -420,21 +425,15 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
       }
       case 'scroll': {
         if (!cfg.scroll) return;
-        if (this.throttle.isThrottled('scroll', this.monitoringConfig.throttle.scroll)) return;
+        if (this.throttle.isThrottled('scroll', this.monitoringConfig.throttle.scroll, false)) return;
         const detail = this.extractDetail(eventObj);
         const scrollTop = detail.scrollTop ?? 0;
         const scrollLeft = detail.scrollLeft ?? 0;
 
         const direction = computeScrollDirection(scrollTop, scrollLeft, this.lastScrollTop, this.lastScrollLeft);
-        this.lastScrollTop = scrollTop;
-        this.lastScrollLeft = scrollLeft;
 
         const scrollHeight = detail.scrollHeight ?? undefined;
         const viewportHeight = this.getViewportSize().height;
-
-        if (this.monitoringConfig.scrollDepth && scrollHeight) {
-          this.scrollDepthTracker.update(page, scrollTop, scrollHeight, viewportHeight);
-        }
 
         handler({
           type: 'scroll',
@@ -447,12 +446,22 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
             ...(scrollHeight != null ? { scrollHeight } : {}),
             ...(viewportHeight ? { viewportHeight } : {}),
           },
+        }, data => {
+          const { scrollTop, scrollLeft, scrollHeight, viewportHeight } = data;
+          this.throttle.isThrottled('scroll', this.monitoringConfig.throttle.scroll);
+          if (typeof scrollTop === 'number') this.lastScrollTop = scrollTop;
+          if (typeof scrollLeft === 'number') this.lastScrollLeft = scrollLeft;
+          if (this.monitoringConfig.capture.pageLifecycle && this.monitoringConfig.scrollDepth &&
+              typeof scrollTop === 'number' && typeof scrollHeight === 'number' && data.page === page) {
+            this.scrollDepthTracker.update(page, scrollTop, scrollHeight,
+              typeof viewportHeight === 'number' ? viewportHeight : 0);
+          }
         });
         break;
       }
       case 'touchstart': {
         const point = this.extractTouchPoint(eventObj);
-        this.touchStartState = { x: point.x, y: point.y, timestamp, target: eventObj, element };
+        this.touchStartState = cfg.swipe && !cfg.touch ? { x: point.x, y: point.y, timestamp } : null;
 
         if (cfg.touch) {
           const touches = eventObj?.touches;
@@ -466,6 +475,10 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
               page,
               touchCount: touches?.length ?? 1,
             },
+          }, ({ x, y }) => {
+            if (cfg.swipe && typeof x === 'number' && typeof y === 'number') {
+              this.touchStartState = { x, y, timestamp };
+            }
           });
         }
         break;
@@ -492,10 +505,12 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
         break;
       }
       case 'touchend': {
+        const start = this.touchStartState;
+        this.touchStartState = null;
         const endPoint = this.extractTouchPoint(eventObj);
 
         if (cfg.touch) {
-          handler({
+          if (!handler({
             type: 'touch_end',
             timestamp,
             data: {
@@ -505,11 +520,13 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
               page,
               touchCount: 0,
             },
-          });
+          }, ({ x, y }) => {
+            endPoint.x = typeof x === 'number' ? x : NaN;
+            endPoint.y = typeof y === 'number' ? y : NaN;
+          })) return;
         }
 
-        if (cfg.swipe && this.touchStartState) {
-          const start = this.touchStartState;
+        if (cfg.swipe && start && Number.isFinite(endPoint.x) && Number.isFinite(endPoint.y)) {
           const swipe = detectSwipe(start.x, start.y, start.timestamp, endPoint.x, endPoint.y, timestamp);
           if (swipe) {
             handler({
@@ -530,10 +547,10 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
           }
         }
 
-        this.touchStartState = null;
         break;
       }
       case 'touchcancel': {
+        this.touchStartState = null;
         if (cfg.touch) {
           handler({
             type: 'touch_end',
@@ -541,7 +558,6 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
             data: { x: 0, y: 0, target, page, touchCount: 0 },
           });
         }
-        this.touchStartState = null;
         break;
       }
       case 'change':
@@ -559,15 +575,10 @@ export class TaroAdapter implements MiniAppPlatformAdapter {
   }
 
   destroy(): void {
-    if (this.routerListenerFn && this.taroInstance?.eventCenter) {
-      this.taroInstance.eventCenter.off('__taroRouterChange', this.routerListenerFn);
-      this.routerListenerFn = null;
-      this.routerListenerAttached = false;
-    }
+    this.releaseRouterListener();
     this.pageShowCallbacks = [];
     this.pageHideCallbacks = [];
     this.routeChangeCallbacks = [];
-    this.appHideCallbacks = [];
   }
 
 }

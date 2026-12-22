@@ -92,6 +92,8 @@ createMiniAppRecorder({
 });
 ```
 
+To skip automatic page events in WeChat and Taro, set `monitoring: { capture: { pageLifecycle: false } }`. This disables `page_enter`, `page_leave`, automatic query capture and the scroll depth summary at page hide. It keeps app hide/show handling and manual events. Interaction events may still carry a page path. On hosts without lifecycle removal APIs, successive sessions reuse one listener per phase within each SDK instance group.
+
 ## WeChat Native Mini Program
 
 Declarative tracking mode: add `sigillum.track()` in your event handlers.
@@ -105,6 +107,7 @@ import { createMiniAppRecorder } from 'sigillum-js/miniapp';
 App({
   onLaunch() {
     const recorder = createMiniAppRecorder({
+      maskInputs: true,
       monitoring: { preset: 'standard' },
       onUpload: async (data) => {
         const res = await new Promise((resolve, reject) => {
@@ -198,6 +201,7 @@ import { createTaroRecorder } from 'sigillum-js/miniapp/taro';
 import Taro from '@tarojs/taro';
 
 const recorder = createTaroRecorder({
+  maskInputs: true,
   autoCapture: true,
   appVersion: '1.0.0',
   monitoring: { preset: 'standard' },
@@ -244,6 +248,23 @@ getTaroSigillum()?.trackEvent({
   data: { name: 'add_to_cart', payload: { productId: '123' } },
 });
 ```
+
+## Pausing and switching accounts
+
+WeChat and Taro resume automatically only after an SDK background pause. Manual `pause()`, including another pause while hidden, requires an explicit `resume()`. While recording, `identify()` adds an identity event. Start a separate session per account and prevent concurrent restarts during the transition.
+
+```js
+async function switchAccount(recorder, changeCredentials, nextUserId) {
+  await recorder.stop()
+  await changeCredentials()
+  recorder.start()
+  recorder.identify(nextUserId)
+}
+```
+
+`stop()` waits for the closing process. Handle failures in `onError` and retain or retry data as needed before switching. For chunks, configure `chunkedUpload: { enabled: true }` and `onChunkUpload`. Deduplicate by `sessionId` and `chunkIndex`. Omit `onUpload` for chunks alone. Providing it also sends a full recording on stop. Pending in-memory chunks do not survive a MiniApp restart.
+
+Pass JSON-serializable events. The recorder snapshots them so edits to callback arguments or exports cannot rewrite a pending upload. Serialization failures such as circular references skip that event and notify `onError`.
 
 ## Web Replay
 
@@ -328,7 +349,7 @@ player.play();
 
 ### `sigillum-js/miniapp/taro`
 
-Same as above, plus:
+Taro shares the lifecycle and inspection methods. Use `trackEvent` in place of WeChat `track`.
 
 | API | Description |
 |-----|-------------|
@@ -356,9 +377,9 @@ Same as above, plus:
 | `monitoring.throttle` | `ThrottleConfig` | — | Override throttle intervals (ms) |
 | `monitoring.scrollDepth` | `boolean` | preset default | Track max scroll depth per page |
 | `monitoring.rules` | `ActionRule[]` | `[]` | Custom action rules |
-| `monitoring.eventFilter` | `function` | — | Global event filter |
-| `onUpload` | `function` | — | Unified upload callback (handles timed chunks, final upload, and crash recovery) |
-| `onChunkUpload` | `function` | — | **Deprecated** — use `onUpload` instead. Will be removed in the next major version. |
+| `monitoring.eventFilter` | `function` | — | Adapter interaction filter, called before masking |
+| `onUpload` | `function` | — | Receives the full recording envelope on stop |
+| `onChunkUpload` | `function` | — | Receives incremental and final chunks when chunking is enabled |
 | `chunkedUpload.enabled` | `boolean` | `false` | Enable chunked upload |
 | `chunkedUpload.interval` | `number` | `60000` | Chunk interval (ms) |
 | `maskInputs` | `boolean` | `false` | Mask input values (see [Privacy Protection](#privacy-protection)) |
@@ -371,7 +392,7 @@ Same as above, plus:
 
 ## Privacy Protection
 
-Both Web (rrweb) and MiniApp SDKs default to **no input masking** (`maskInputs: false` / `maskAllInputs: false`). This means user input values (text fields, search boxes, etc.) are recorded in plaintext by default.
+Web masks passwords by default, including when you add other input types. Keep `password: true` explicit for older versions. Other Web inputs and MiniApp inputs may be recorded in plaintext unless you enable masking. MiniApp `maskInputs` and Web `maskAllInputs` both default to `false`.
 
 > **Important**: If your application handles sensitive data (passwords, phone numbers, ID numbers, payment info, medical records, etc.), you **must** enable input masking before going to production.
 
@@ -379,7 +400,7 @@ Both Web (rrweb) and MiniApp SDKs default to **no input masking** (`maskInputs: 
 
 ```javascript
 createMiniAppRecorder({
-  maskInputs: true,   // Mask all input values
+  maskInputs: true,   // Mask the value fields listed below
   // ...
 });
 ```
@@ -389,7 +410,7 @@ When enabled, masking rules are:
 - Non-string, non-null values (numbers, booleans) → replaced with `"***"`
 - `null` / `undefined` → kept as-is
 
-Masking is applied synchronously inside `captureEvent` — raw values never enter the event buffer or leave the device.
+Masking covers `input.data.value` and `data.payload.value` on `submit`, `change` and `confirm` custom events. A form object becomes a single `"***"`. The adapter calls `monitoring.eventFilter` with a detached copy before masking. Changes to that copy do not change the host form. Returning `false` or throwing excludes the event from recording and derived data. A rejected scroll will not contribute to `scroll_depth`. You can also reject the depth event itself. When touch capture is enabled, rejecting either endpoint prevents its swipe. With touch capture off, filter `swipe` directly or disable it via `capture.swipe`. Manual Taro `trackEvent` calls bypass the adapter filter. Review page queries, datasets, text, traits and other custom payloads separately.
 
 ### Web (rrweb)
 
@@ -513,7 +534,7 @@ Disabled by default (`maskInputs: false`). When enabled (`maskInputs: true`), ma
 - Non-string, non-null values (numbers, booleans, etc.) → replaced with `"***"`
 - `null` / `undefined` → kept as-is
 
-Masking is applied synchronously inside `captureEvent` — raw values never enter the event buffer.
+See [Privacy Protection](#privacy-protection) for the fields covered.
 
 **Q: Too many scroll events in full mode?**
 Full mode throttles scroll at 100ms (max 10/sec). Override via `monitoring.throttle.scroll`, e.g. set to 500ms for lower frequency. See the "Throttle Intervals" section above.

@@ -25,6 +25,31 @@ const STORE_NAME = 'recordings';
 export const DEFAULT_MAX_AGE = 7 * 24 * 60 * 60 * 1000; // 7 days
 const STORAGE_USAGE_THRESHOLD = 0.8; // 80%
 
+// IndexedDB uses structured clones. JSON serialization drops undefined
+// fields and treats all ArrayBuffers as {}. Keep unfamiliar values on disk
+// when equality cannot be established.
+function sameStoredValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const kind = Object.prototype.toString.call(a);
+  if (kind !== Object.prototype.toString.call(b)) return false;
+  if (kind === '[object ArrayBuffer]') {
+    const left = new Uint8Array(a as ArrayBuffer);
+    const right = new Uint8Array(b as ArrayBuffer);
+    return left.length === right.length && left.every((byte, i) => byte === right[i]);
+  }
+  if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
+    return a.byteOffset === b.byteOffset && a.byteLength === b.byteLength && sameStoredValue(a.buffer, b.buffer);
+  }
+  if (kind === '[object Date]') return Object.is(Number(a), Number(b));
+  if (kind === '[object Array]') {
+    if ((a as unknown[]).length !== (b as unknown[]).length) return false;
+  } else if (kind !== '[object Object]') return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key =>
+    Object.prototype.hasOwnProperty.call(b, key) && sameStoredValue(Reflect.get(a, key), Reflect.get(b, key)));
+}
+
 /** 增量缓存 chunk 条目 */
 export interface CachedChunk {
   /** 复合 key：{sessionId}:{cacheChunkIndex} */
@@ -163,12 +188,8 @@ export class CacheManager {
 
   private initDB(): Promise<boolean> {
     return new Promise((resolve) => {
-      if (typeof indexedDB === 'undefined') {
-        resolve(false);
-        return;
-      }
-
       try {
+        // Even reading the global can throw in a storage-restricted frame.
         const request = indexedDB.open(DB_NAME, DB_VERSION);
 
         let blocked = false;
@@ -380,9 +401,15 @@ export class CacheManager {
         const transaction = this.db!.transaction([STORE_NAME], 'readwrite');
         const store = transaction.objectStore(STORE_NAME);
         const existing = store.get(data.id);
-        existing.onsuccess = () => {
+        // The initial lease check cannot cover another context without Web
+        // Locks. Check both an existing key and the stream on every append.
+        const owner = store.index('sessionId').openCursor(data.sessionId, 'prev');
+        owner.onsuccess = () => {
           try {
-            if (existing.result && existing.result.sessionId !== data.sessionId) {
+            const guard = (data as CachedChunk & { recoveryGuard?: unknown }).recoveryGuard;
+            if ((existing.result && (existing.result.sessionId !== data.sessionId ||
+                !sameStoredValue(existing.result.recoveryGuard, guard))) ||
+                (owner.result && !sameStoredValue(owner.result.value.recoveryGuard, guard))) {
               transaction.abort();
               return;
             }
@@ -402,14 +429,16 @@ export class CacheManager {
   // tab does not participate in our locks and can append or replace chunks
   // during the callback. Compare and delete in one read/write transaction.
   protected async deleteRecording(id: string, snapshot?: CachedChunk[]): Promise<'changed' | void> {
-    if (!snapshot?.length || !this.previousRows.has(snapshot[0])) {
+    if (!snapshot?.length) {
       const rows = await this.getSessionChunks(id);
       if (!rows.some(row => this.previousRows.has(row))) {
         await this.deleteRows(rows, rows.map(row => row.id));
       }
       return;
     }
-    const db = this.previous;
+    // Direct CacheManager users can also change the current store without a lease.
+    if (this.ambiguous(snapshot)) return 'changed';
+    const db = this.previousRows.has(snapshot[0]) ? this.previous : this.db;
     if (!db) return;
     return new Promise<'changed' | void>(resolve => {
       try {
@@ -426,7 +455,7 @@ export class CacheManager {
             changed = true;
             if (current.length !== snapshot.length) return;
             for (let i = 0; i < current.length; i++) {
-              if (JSON.stringify(current[i]) !== JSON.stringify(snapshot[i])) return;
+              if (!sameStoredValue(current[i], snapshot[i])) return;
             }
             changed = false;
             for (const row of current) store.delete(row.id);
@@ -436,7 +465,7 @@ export class CacheManager {
     });
   }
 
-  private async deleteRows(rows: CachedChunk[], ids: string[]): Promise<void> {
+  private async deleteRows(rows: CachedChunk[], ids: string[], explicit = false): Promise<void> {
     const keys = new Set(ids);
     const selected = rows.filter(row => keys.has(row.id));
     if (!this.db || !selected.length || this.ambiguous(selected)) return;
@@ -449,7 +478,25 @@ export class CacheManager {
         const store = transaction.objectStore(STORE_NAME);
         transaction.oncomplete = transaction.onabort = () => resolve();
         try {
-          for (const row of selected) store.delete(row.id);
+          // The retention scan predates the lease. A previous tab or a
+          // direct writer may already have refreshed one of these keys.
+          for (const row of selected) {
+            if (explicit) {
+              store.delete(row.id);
+              continue;
+            }
+            const read = store.get(row.id);
+            read.onsuccess = () => {
+              try {
+                if (!read.result) return;
+                if (!sameStoredValue(read.result, row)) {
+                  transaction.abort();
+                  return;
+                }
+                store.delete(row.id);
+              } catch { transaction.abort(); }
+            };
+          }
         } catch {
           // A synchronous failure does not automatically roll back prior deletes.
           transaction.abort();
@@ -521,7 +568,7 @@ export class CacheManager {
   async deleteChunk(id: string): Promise<void> {
     const ready = await this.dbReady;
     if (!ready || !this.db) return;
-    await this.deleteRows(await this.getAllInternal(), [id]);
+    await this.deleteRows(await this.getAllInternal(), [id], true);
   }
 
   /**
@@ -533,7 +580,7 @@ export class CacheManager {
 
     const chunks = await this.getSessionChunks(sessionId);
     const ids = chunks.map(c => c.id);
-    await this.deleteRows(chunks, ids);
+    await this.deleteRows(chunks, ids, true);
   }
 
   /**

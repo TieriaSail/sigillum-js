@@ -7,21 +7,23 @@ import { getRecorder, resetRecorder } from 'sigillum-js';
 import { useSessionRecorder, useAutoRecord } from 'sigillum-js/react';
 import { ReplayPlayer, ReplayPage } from 'sigillum-js/ui';
 
+// 假设接口只在保存成功后返回 2xx。若另有业务回执，需同时校验。
+async function uploadRecording(chunk: unknown) {
+  const response = await fetch('/api/recordings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(chunk),
+  });
+  return { success: response.ok, shouldRetry: response.status >= 500 };
+}
+
 /**
  * 示例 1: 基础使用
  */
 export function Example1_BasicUsage() {
   useEffect(() => {
     const recorder = getRecorder({
-      onUpload: async (data) => {
-        console.log('上传数据:', data);
-        await fetch('/api/recordings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
-        });
-        return { success: true };
-      },
+      onUpload: uploadRecording,
       debug: true,
     });
 
@@ -32,7 +34,7 @@ export function Example1_BasicUsage() {
     };
   }, []);
 
-  return <div>基础使用示例 - 查看控制台</div>;
+  return <div>基础使用示例</div>;
 }
 
 /**
@@ -41,24 +43,9 @@ export function Example1_BasicUsage() {
 export function Example2_FieldMapping() {
   useEffect(() => {
     const recorder = getRecorder({
-      fieldMapping: [
-        ['sessionId', 'id'],
-        ['events', 'content', JSON.stringify, JSON.parse],
-        ['startTime', 'start_at'],
-        ['endTime', 'end_at'],
-        ['duration', 'duration_ms'],
-        ['url', 'page_url'],
-      ],
-      beforeUpload: (data) => ({
-        ...data,
-        user_id: 'current-user-id',
-        created_at: new Date().toISOString(),
-      }),
-      onUpload: async (data) => {
-        console.log('后端格式数据:', data);
-        // data 结构: { id, content, start_at, end_at, duration_ms, page_url, user_id, created_at }
-        return { success: true };
-      },
+      beforeUpload: chunk => ({ ...chunk, client: 'web' }),
+      onUpload: async ({ sessionId, events, ...rest }) =>
+        uploadRecording({ ...rest, id: sessionId, content: JSON.stringify(events) }),
     });
 
     recorder.start();
@@ -68,7 +55,7 @@ export function Example2_FieldMapping() {
     };
   }, []);
 
-  return <div>字段映射示例 - 查看控制台</div>;
+  return <div>字段映射示例</div>;
 }
 
 /**
@@ -76,15 +63,11 @@ export function Example2_FieldMapping() {
  */
 export function Example3_ConditionalEnable() {
   useEffect(() => {
+    // 同一次会话的启动和缓存恢复使用同一个采样决定。
+    const sampled = Math.random() < 0.1;
     const recorder = getRecorder({
-      // 只录制 VIP 用户或 10% 的普通用户
-      enabled: () => {
-        const isVIP = localStorage.getItem('isVIP') === 'true';
-        return isVIP || Math.random() < 0.1;
-      },
-      onUpload: async () => {
-        return { success: true };
-      },
+      enabled: () => localStorage.getItem('isVIP') === 'true' || sampled,
+      onUpload: uploadRecording,
       onUnsupported: (reason) => {
         console.log('录制不支持:', reason);
       },
@@ -109,9 +92,7 @@ export function Example4_WithLogger() {
     // import { logger } from '@/utils/logger-config';
 
     const recorder = getRecorder({
-      onUpload: async () => {
-        return { success: true };
-      },
+      onUpload: uploadRecording,
     });
 
     // 从 logger 获取 sessionId（假设 logger 有这个方法）
@@ -138,10 +119,7 @@ export function Example4_WithLogger() {
 export function Example5_ReactHook() {
   const { start, stop, pause, resume, addTag, getStatus, getSessionId } =
     useSessionRecorder({
-      onUpload: async (data) => {
-        console.log('上传:', data);
-        return { success: true };
-      },
+      onUpload: uploadRecording,
     });
 
   return (
@@ -167,10 +145,7 @@ export function Example5_ReactHook() {
  */
 export function Example6_AutoRecord() {
   const { sessionId, status, addTag, identify } = useAutoRecord({
-    onUpload: async (data) => {
-      console.log('上传:', data);
-      return { success: true };
-    },
+    onUpload: uploadRecording,
   });
 
   // 关联用户身份（登录后等任意时刻调用）
@@ -314,9 +289,7 @@ export function Example10_Privacy() {
           ignoreClass: 'rr-ignore',
         },
       },
-      onUpload: async () => {
-        return { success: true };
-      },
+      onUpload: uploadRecording,
     });
 
     recorder.start();
@@ -353,11 +326,7 @@ export function Example11_Production() {
     const isProd = process.env.NODE_ENV === 'production';
 
     const recorder = getRecorder({
-      enabled: () => {
-        // 生产环境：只录制 10% 的用户
-        // 开发环境：总是录制
-        return !isProd || Math.random() < 0.1;
-      },
+      enabled: !isProd || Math.random() < 0.1,
       rrwebConfig: {
         recordMouseMove: true,
         mouseMoveInterval: isProd ? 100 : 50, // 生产环境降低采样
@@ -372,14 +341,7 @@ export function Example11_Production() {
       },
       maxDuration: 30 * 60 * 1000, // 30 分钟
       maxRetries: 3,
-      onUpload: async (data) => {
-        const response = await fetch('/api/recordings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
-        });
-        return { success: response.ok };
-      },
+      onUpload: uploadRecording,
       onUnsupported: (reason) => {
         // 记录到日志系统
         console.log('Session replay not supported:', reason);

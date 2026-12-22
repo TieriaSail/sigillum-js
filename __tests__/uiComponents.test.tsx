@@ -1,24 +1,34 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import React from 'react';
-import { render, screen, cleanup, waitFor, act } from '@testing-library/react';
+import { render, screen, cleanup, waitFor, act, fireEvent } from '@testing-library/react';
 
 let lastReplayerEvents: unknown = null;
 let lastReplayerOptions: Record<string, unknown> | null = null;
 
+const seekPaused = vi.fn();
+const constructed = vi.fn();
+const destroyed = vi.fn();
+const metadata = vi.fn();
+const finishes: Array<() => void> = [];
+
 class MockReplayer {
   wrapper: HTMLDivElement;
   constructor(events: unknown, options: Record<string, unknown>) {
+    constructed(events);
     lastReplayerEvents = events;
     lastReplayerOptions = options;
     this.wrapper = document.createElement('div');
   }
-  getMetaData() { return { startTime: 0, endTime: 60000, totalTime: 60000 }; }
+  getMetaData() { metadata(); return { startTime: 0, endTime: 60000, totalTime: 60000 }; }
   getCurrentTime() { return 0; }
-  on() { return this; }
+  on(name: string, listener: () => void) {
+    if (name === 'finish') finishes.push(listener);
+    return this;
+  }
   play() { /* noop */ }
-  pause() { /* noop */ }
+  pause(offset?: number) { seekPaused(offset); }
   setConfig() { /* noop */ }
-  destroy() { /* noop */ }
+  destroy() { destroyed(); }
   getMirror() { return {}; }
 }
 
@@ -29,6 +39,7 @@ vi.mock('rrweb', () => {
   };
 });
 
+import type { FieldMapping } from '../src/types';
 import { ReplayPlayer, SessionInfo, ReplayPage } from '../src/ui/index';
 
 const sampleServerData = {
@@ -53,7 +64,7 @@ const customMappedData = {
   page_url: 'https://example.com/mapped',
 };
 
-const customFieldMapping: [string, string, ...any[]][] = [
+const customFieldMapping: FieldMapping[] = [
   ['sessionId', 'id'],
   ['events', 'content', JSON.stringify, JSON.parse],
   ['startTime', 'start_at'],
@@ -63,7 +74,17 @@ const customFieldMapping: [string, string, ...any[]][] = [
 ];
 
 describe('UI Components', () => {
+  // Resolve the mock before any ReplayPage can unmount with its import pending.
+  beforeAll(async () => {
+    expect((await import('rrweb')).Replayer).toBe(MockReplayer);
+  });
+
   beforeEach(() => {
+    finishes.length = 0;
+    constructed.mockClear();
+    seekPaused.mockClear();
+    destroyed.mockClear();
+    metadata.mockReset();
     lastReplayerEvents = null;
     lastReplayerOptions = null;
   });
@@ -137,6 +158,126 @@ describe('UI Components', () => {
     it('无数据时应显示"无录制数据"', () => {
       render(<ReplayPlayer data={null as any} />);
       expect(screen.getByText('No recording data')).toBeTruthy();
+    });
+
+    it('shows the empty state without controls for a recording with no events', () => {
+      render(<ReplayPlayer data={{ ...sampleServerData, events: [] }} />);
+      expect(screen.queryAllByRole('button')).toHaveLength(0);
+      expect(screen.getByText('No recording data')).toBeTruthy();
+      expect(constructed).not.toHaveBeenCalled();
+    });
+
+    it('keeps one player when the default config is omitted', async () => {
+      const view = render(<ReplayPlayer data={sampleServerData} />);
+      await waitFor(() => expect(constructed).toHaveBeenCalled());
+      view.rerender(<ReplayPlayer className="updated" data={sampleServerData} />);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(constructed).toHaveBeenCalledTimes(1);
+      expect(destroyed).not.toHaveBeenCalled();
+      expect((lastReplayerOptions!.root as HTMLElement).style.visibility).toBe('visible');
+      view.unmount();
+      expect(destroyed).toHaveBeenCalledTimes(1);
+    });
+
+    it('cleans up a failed player and can load a different recording', async () => {
+      metadata.mockImplementationOnce(() => { throw new Error('invalid recording'); });
+      const config = {};
+      const view = render(<ReplayPlayer config={config} data={sampleServerData} />);
+      await screen.findByText('Failed to load player');
+      const releasesAfterFailure = destroyed.mock.calls.length;
+      view.rerender(<ReplayPlayer config={config} data={{ ...sampleServerData, sessionId: 'retry' }} />);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(constructed).toHaveBeenCalledTimes(2);
+      expect(releasesAfterFailure).toBe(1);
+      expect(destroyed).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('Failed to load player')).toBeNull();
+      view.unmount();
+      expect(destroyed).toHaveBeenCalledTimes(2);
+    });
+
+    it('ignores finish events from a replaced recording', async () => {
+      const onFinish = vi.fn();
+      const config = {};
+      const view = render(<ReplayPlayer config={config} data={sampleServerData} onFinish={onFinish} />);
+      await waitFor(() => expect(finishes).toHaveLength(1));
+      view.rerender(<ReplayPlayer config={config} data={{ ...sampleServerData, sessionId: 'next' }} onFinish={onFinish} />);
+      await waitFor(() => expect(finishes).toHaveLength(2));
+      act(() => finishes[0]());
+      expect(onFinish).not.toHaveBeenCalled();
+      act(() => finishes[1]());
+      expect(onFinish).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the instance and delivers events to the latest host callback', async () => {
+      const first = vi.fn();
+      const next = vi.fn();
+      const view = render(<ReplayPlayer data={sampleServerData} onFinish={first} />);
+      await screen.findByRole('button', { name: 'Play' });
+      view.rerender(<ReplayPlayer data={sampleServerData} onFinish={next} />);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      act(() => finishes[0]());
+      expect(first).not.toHaveBeenCalled();
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(destroyed).not.toHaveBeenCalled();
+    });
+
+    it('compares individual replay settings when the host recreates config', async () => {
+      const view = render(<ReplayPlayer data={sampleServerData} config={{ speed: 2 }} />);
+      await screen.findByRole('button', { name: 'Play' });
+      view.rerender(<ReplayPlayer data={sampleServerData} config={{ speed: 2 }} />);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(destroyed).not.toHaveBeenCalled();
+      view.rerender(<ReplayPlayer data={sampleServerData} config={{ speed: 4 }} />);
+      await waitFor(() => expect(lastReplayerOptions?.speed).toBe(4));
+      expect(destroyed).toHaveBeenCalledTimes(1);
+    });
+
+    const pointer = (target: HTMLElement | Window, name: string, id: number, x: number) => {
+      const event = new MouseEvent(name, { clientX: x, bubbles: true });
+      Object.defineProperty(event, 'pointerId', { value: id });
+      fireEvent(target, event);
+    };
+
+    it.each(['pointercancel', 'blur', 'replacement', 'foreign pointer', 'hidden controls'])(
+      'scopes progress drags to their pointer and player on %s', async mode => {
+        const view = render(<ReplayPlayer data={sampleServerData} />);
+        const play = await screen.findByRole('button', { name: 'Play' });
+        const bar = play.parentElement!.previousElementSibling as HTMLElement;
+        bar.getBoundingClientRect = () => new DOMRect(0, 0, 100, 10);
+        try {
+          pointer(bar, 'pointerdown', 7, 25);
+          expect(seekPaused).toHaveBeenLastCalledWith(15000);
+          pointer(window, 'pointermove', 7, 50);
+          expect(seekPaused).toHaveBeenLastCalledWith(30000);
+          if (mode === 'replacement') {
+            view.rerender(<ReplayPlayer data={{ ...sampleServerData, sessionId: 'next' }} />);
+            await waitFor(() => expect(constructed).toHaveBeenCalledTimes(2));
+          } else if (mode === 'hidden controls') {
+            view.rerender(<ReplayPlayer data={sampleServerData} config={{ showController: false }} />);
+            await act(async () => { await vi.dynamicImportSettled(); });
+          } else if (mode !== 'foreign pointer') {
+            pointer(window, mode, 7, 80);
+          }
+          pointer(window, 'pointermove', mode === 'foreign pointer' ? 8 : 7, 75);
+          expect(seekPaused).toHaveBeenCalledTimes(2);
+          if (mode === 'foreign pointer') {
+            pointer(window, 'pointerup', 8, 75);
+            pointer(window, 'pointermove', 7, 100);
+            expect(seekPaused).toHaveBeenLastCalledWith(60000);
+          }
+        } finally {
+          pointer(window, 'pointerup', 7, 75);
+        }
+      },
+    );
+
+    it('does not seek when a hidden progress bar has no width', async () => {
+      render(<ReplayPlayer data={sampleServerData} />);
+      const play = await screen.findByRole('button', { name: 'Play' });
+      const bar = play.parentElement!.previousElementSibling as HTMLElement;
+      pointer(bar, 'pointerdown', 8, 0);
+      pointer(window, 'pointerup', 8, 0);
+      expect(seekPaused).not.toHaveBeenCalled();
     });
 
     it('有数据时应渲染容器', async () => {
@@ -273,9 +414,10 @@ describe('UI Components', () => {
   });
 
   describe('ReplayPage', () => {
-    it('应同时渲染 SessionInfo 和 ReplayPlayer', () => {
+    it('应同时渲染 SessionInfo 和 ReplayPlayer', async () => {
       render(<ReplayPage data={sampleServerData} />);
 
+      await waitFor(() => expect(constructed).toHaveBeenCalled());
       // SessionInfo 应该可见
       expect(screen.getByText('Session Info')).toBeTruthy();
       expect(screen.getByText('sess-123')).toBeTruthy();

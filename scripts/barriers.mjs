@@ -30,6 +30,9 @@ try {
 const reports = engines.map(engine => ({ engine, manifest, passed: scenarios }));
 checkReports(manifest, reports);
 for (const invalid of [
+  ...['ui-replay', 'action-replay'].map(name => [
+    { ...reports[0], passed: scenarios.filter(s => s !== name) }, ...reports.slice(1),
+  ]),
   reports.slice(1), [reports[1], reports[1], reports[2]],
   [{ ...reports[0], passed: [] }, ...reports.slice(1)],
   [{ ...reports[0], manifest: { ...manifest, archiveHash: 'wrong' } }, ...reports.slice(1)],

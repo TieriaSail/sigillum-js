@@ -15,14 +15,29 @@ import type {
   SigillumRecording,
 } from './types';
 import { SIGILLUM_SCHEMA_VERSION } from './types';
+import { copyChunk } from '../copyChunk';
 import { SDK_VERSION } from '../version';
 import { EventBuffer } from './EventBuffer';
 import { SessionManager } from './SessionManager';
+
+// Native form submissions and changes are encoded as custom events, with
+// detail.value under payload. A whole form can be present in that one field.
+function maskInputValue(event: TrackEvent): void {
+  let data = event.data;
+  if (event.type === 'custom') {
+    if (!['submit', 'change', 'confirm'].includes(data.name as string)) return;
+    if (!data.payload || typeof data.payload !== 'object') return;
+    data = data.payload as Record<string, unknown>;
+  } else if (event.type !== 'input') return;
+  const value = data.value;
+  if (value != null) data.value = typeof value === 'string' ? '*'.repeat(value.length) : '***';
+}
 
 export class EventRecorder {
   private options: MiniAppRecorderOptions;
   private buffer: EventBuffer;
   private session: SessionManager;
+  private ending?: SessionManager;
   private destroying = false;
   private closing = new Set<SessionManager>();
   private status: MiniAppRecordingStatus = 'idle';
@@ -63,14 +78,16 @@ export class EventRecorder {
     });
 
     const session = this.session;
-    this.setStatus('recording');
-    if (session !== this.session || this.getStatus() !== 'recording') return;
-
-    this.captureEvent({
+    // A status callback may pause, push an event or stop immediately.
+    const first: TrackEvent = {
       type: 'session_start',
       timestamp: Date.now(),
       data: { platform, sdkVersion: SDK_VERSION, appVersion },
-    });
+    };
+    this.buffer.push(first);
+    this.setStatus('recording');
+    if (session !== this.session || this.getStatus() !== 'recording') return;
+    this.notifyEvent(first);
 
     if (session === this.session && this.getStatus() === 'recording') {
       this.startMaxDurationTimer();
@@ -81,6 +98,8 @@ export class EventRecorder {
   async stop(): Promise<void> {
     if (this.status !== 'recording' && this.status !== 'paused') return;
 
+    if (this.closing.has(this.session)) return;
+    if (this.ending === this.session) return this.finish();
     const endEvent: TrackEvent = {
       type: 'session_end',
       timestamp: Date.now(),
@@ -94,14 +113,14 @@ export class EventRecorder {
   }
 
   pause(): void {
-    if (this.status !== 'recording') return;
+    if (this.status !== 'recording' || this.closing.has(this.session)) return;
     this.elapsedBeforePause += Date.now() - this.recordingStartTime;
     this.clearTimers();
     this.setStatus('paused');
   }
 
   resume(): void {
-    if (this.status !== 'paused') return;
+    if (this.status !== 'paused' || this.closing.has(this.session)) return;
 
     this.recordingStartTime = Date.now();
     const session = this.session;
@@ -130,18 +149,23 @@ export class EventRecorder {
   // ==================== 事件采集 ====================
 
   captureEvent(event: TrackEvent): void {
-    if (this.status !== 'recording') return;
+    if (this.status !== 'recording' || this.ending === this.session || this.closing.has(this.session)) return;
 
-    if (this.options.maskInputs === true && event.type === 'input' && event.data) {
-      const original = event.data as Record<string, unknown>;
-      const masked = { ...original };
-      if (typeof masked.value === 'string') {
-        masked.value = '*'.repeat(masked.value.length);
-      } else if (masked.value != null) {
-        masked.value = '***';
+    const session = this.session;
+    // Store only the JSON payload that can be replayed. A circular or throwing
+    // field must not poison the whole batch or leave a live caller reference.
+    try {
+      event = JSON.parse(JSON.stringify(event)) as TrackEvent;
+      if (!event || typeof event.type !== 'string' || !event.data || typeof event.data !== 'object') {
+        throw new Error('Invalid miniapp event');
       }
-      event = { ...event, data: masked };
+      if (this.options.maskInputs === true) maskInputValue(event);
+    } catch (error) {
+      try { this.options.onError?.(error instanceof Error ? error : new Error(String(error))); }
+      catch { /* isolate diagnostics */ }
+      return;
     }
+    if (this.session !== session || this.getStatus() !== 'recording') return;
 
     const accepted = this.buffer.push(event);
     if (!accepted) {
@@ -155,9 +179,12 @@ export class EventRecorder {
     }
 
     this.analyzeEvent(event);
+    this.notifyEvent(event);
+  }
 
+  private notifyEvent(event: TrackEvent): void {
     try {
-      this.options.onEventEmit?.(event, this.buffer.getEventCount());
+      this.options.onEventEmit?.(copyChunk(event), this.buffer.getEventCount());
     } catch {
       // silent
     }
@@ -183,7 +210,7 @@ export class EventRecorder {
   }
 
   getMetadata(): MiniAppSessionMetadata | null {
-    return this.session.getMetadata();
+    return copyChunk(this.session.getMetadata());
   }
 
   exportRecording(): SigillumRecording<MiniAppRawRecordingData> | null {
@@ -201,7 +228,7 @@ export class EventRecorder {
       source: 'miniapp',
       sdkVersion: SDK_VERSION,
       exportedAt: Date.now(),
-      recording,
+      recording: copyChunk(recording),
     };
   }
 
@@ -259,7 +286,7 @@ export class EventRecorder {
       inputCount: this.inputCount,
       scrollCount: this.scrollCount,
       pageChangeCount: this.pageChanges.length,
-      pageChanges: [...this.pageChanges],
+      pageChanges: this.pageChanges.map(change => ({ ...change })),
       duration: this.getRecordingDuration(),
       visitedPages: Array.from(this.visitedPages),
     };
@@ -278,29 +305,35 @@ export class EventRecorder {
   }
 
   private startMaxDurationTimer(): void {
+    if (this.maxDurationTimer !== null) return;
+    const session = this.session;
     const maxDuration = this.options.maxDuration ?? 30 * 60 * 1000;
     const remaining = Math.max(0, maxDuration - this.elapsedBeforePause);
     this.maxDurationTimer = setTimeout(() => {
-      if (this.status === 'recording') {
-        const session = this.session;
-        this.captureEvent({
-          type: 'session_end',
-          timestamp: Date.now(),
-          data: { reason: 'max_duration' as const },
-        });
-        if (session !== this.session || this.getStatus() === 'stopped') return;
-        void this.finish();
-      }
+      if (session !== this.session || this.status !== 'recording') return;
+      const end: TrackEvent = {
+        type: 'session_end',
+        timestamp: Date.now(),
+        data: { reason: 'max_duration' },
+      };
+      this.buffer.forceAppend(end);
+      this.ending = session;
+      this.notifyEvent(end);
+      this.ending = undefined;
+      if (session === this.session && this.getStatus() !== 'stopped') void this.finish();
     }, remaining);
   }
 
   private startChunkTimer(): void {
+    if (this.chunkTimer !== null) return;
+    const session = this.session;
     const config = this.options.chunkedUpload;
     if (!config?.enabled || !this.options.onChunkUpload) return;
 
     const interval = config.interval ?? 60000;
     this.chunkTimer = setInterval(() => {
-      this.session.uploadChunk(
+      if (session !== this.session || this.status !== 'recording') return;
+      session.uploadChunk(
         this.buffer.getEvents(),
         this.buildSummary(),
         false,
@@ -343,11 +376,11 @@ export class EventRecorder {
   }
 
   private clearTimers(): void {
-    if (this.maxDurationTimer) {
+    if (this.maxDurationTimer !== null) {
       clearTimeout(this.maxDurationTimer);
       this.maxDurationTimer = null;
     }
-    if (this.chunkTimer) {
+    if (this.chunkTimer !== null) {
       clearInterval(this.chunkTimer);
       this.chunkTimer = null;
     }

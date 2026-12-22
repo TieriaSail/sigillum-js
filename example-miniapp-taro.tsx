@@ -13,30 +13,27 @@ import { createTaroRecorder, getTaroSigillum } from 'sigillum-js/miniapp/taro';
 
 const recorder = createTaroRecorder({
   autoCapture: true,
+  maskInputs: true,
   appVersion: '1.0.0',
-  monitoring: { preset: 'full' },
-
-  // data 是 SigillumRecording 信封格式，后端可通过 data.source 区分 web / miniapp
-  onUpload: async (data) => {
-    const res = await Taro.request({
-      url: 'https://your-api.com/api/recordings',
-      method: 'POST',
-      data,
-    });
-    return { success: res.statusCode === 200 };
+  monitoring: {
+    preset: 'full',
+    // 可加 capture: { pageLifecycle: false } 关闭自动页面事件。
+    // 过滤器接收遮盖前的副本。这里单独排除滚动深度汇总。
+    eventFilter: event => event.type !== 'scroll_depth',
   },
 
+  // 这里只上传增量分段。若另配 onUpload，结束时还会发送完整录像。
   chunkedUpload: {
     enabled: true,
     interval: 60000,
   },
   onChunkUpload: async (chunk) => {
-    await Taro.request({
+    const res = await Taro.request({
       url: 'https://your-api.com/api/recording-chunks',
       method: 'POST',
       data: chunk,
     });
-    return { success: true };
+    return { success: res.statusCode === 200 };
   },
 
   onError: (error) => {
@@ -49,8 +46,8 @@ function App({ children }: { children: ReactNode }) {
     recorder.start();
     return () => {
       // fire-and-forget: stop 是异步的，但 React 清理函数不能 await
-      // 未上传完的数据会由 onChunkUpload 在下次启动时恢复
-      recorder.stop();
+      // 进程退出可能丢失内存中的待上传段，可靠投递需由业务持久化。
+      void recorder.stop();
     };
   }, []);
 
@@ -111,9 +108,6 @@ function trackAddToCart(productId: string, price: number) {
 
 // ==================== 登录后关联用户 ====================
 
-async function handleLogin() {
-  const userInfo = await Taro.getUserInfo();
-  getTaroSigillum()?.identify('user-456', {
-    nickname: userInfo.userInfo.nickName,
-  });
+function handleLogin(anonymousId: string) {
+  getTaroSigillum()?.identify(anonymousId);
 }

@@ -4,7 +4,7 @@
  *
  * 特性：
  * - 手动控制录制（start/stop/pause/resume）
- * - 字段映射（适配自定义后端数据结构）
+ * - 自定义上传处理（适配后端数据结构）
  * - IndexedDB 缓存（防止页面崩溃丢失数据）
  * - 兼容性检查（不兼容时静默处理）
  * - 完整的 rrweb 隐私保护配置透传
@@ -20,6 +20,7 @@
 
 import { record } from 'rrweb';
 import { observeHistory } from './observeHistory';
+import { diagnosticError, uploadDecision } from './uploadResult';
 import { copyChunk } from './copyChunk';
 import type {
   SessionRecorderOptions,
@@ -135,6 +136,100 @@ const POINTER_TYPE = {
   Touch: 2,
 } as const;
 
+// rrweb can serialize a default value instead of the empty live value.
+// Redact that fallback on serialized nodes before user processors and packFn.
+// Leave the host controls and nonempty values from maskInputFn untouched.
+function guardFormDefaults(
+  all: boolean,
+  masks: Record<string, boolean | undefined>,
+  passwords: WeakSet<object>,
+) {
+  // rrweb's built-in "all" list omits these input types. In particular
+  // the checkbox/radio observer copies values even when only checked changes.
+  const extraTypes = new Set(['hidden', 'checkbox', 'radio', 'file', 'button', 'submit', 'reset', 'image']);
+
+  function lookup(id: number): HTMLInputElement | null {
+    try { return record.mirror?.getNode(id) as HTMLInputElement | null; }
+    catch { return null; }
+  }
+
+  function needsFallback(field: HTMLInputElement | null, type: string): boolean {
+    if (all && extraTypes.has(type)) return true;
+    if (!field || !masks.password || !passwords.has(field)) return false;
+    // A synchronous change event can beat rrweb's MutationObserver when a
+    // password is revealed. Keep the original protection across that gap.
+    return type !== 'password' && !field.hasAttribute('data-rr-is-password') &&
+      (!all && !masks[type]);
+  }
+
+  function redact(recorded: Record<string, unknown>, key: string): void {
+    const value = recorded[key];
+    if (typeof value === 'string') recorded[key] = '*'.repeat(value.length);
+  }
+
+  function protectChange(id: number, data: Record<string, any>, key: string): void {
+    if (typeof data[key] !== 'string') return;
+    try {
+      const field = lookup(id);
+      if (!field) {
+        if (all || masks.password) redact(data, key);
+        return;
+      }
+      const type = field.type;
+      if (type === 'password') passwords.add(field);
+      if (needsFallback(field, type)) redact(data, key);
+    } catch { redact(data, key); }
+  }
+
+  function process(root: any): void {
+    const pending = [root];
+    while (pending.length) {
+      const node = pending.pop();
+      if (!node) continue;
+      const attrs = node.attributes;
+      const tag = node.tagName;
+      if (attrs && (tag === 'input' || tag === 'textarea')) {
+        const type = 'data-rr-is-password' in attrs ? 'password' : String(attrs.type || 'text').toLowerCase();
+        const field = lookup(node.id);
+        if (field && type === 'password') passwords.add(field);
+        try {
+          if (tag === 'input' && needsFallback(field, type)) redact(attrs, 'value');
+        } catch { redact(attrs, 'value'); }
+        if (all || masks[tag] || (tag === 'input' && masks[type])) {
+          if (attrs.value) {
+            try { if (!field?.value) attrs.value = ''; }
+            catch { attrs.value = ''; }
+          }
+          if (tag === 'textarea') {
+            for (const child of node.childNodes ?? []) {
+              if (typeof child.textContent === 'string') child.textContent = '';
+            }
+          }
+        }
+      }
+      for (const child of node.childNodes ?? []) pending.push(child);
+    }
+  }
+
+  return {
+    name: 'sigillum/form-defaults',
+    options: {},
+    eventProcessor(event: EventWithTime) {
+      if (event.type === RRWEB_EVENT_TYPE.FullSnapshot) process(event.data?.node);
+      if (event.type !== RRWEB_EVENT_TYPE.IncrementalSnapshot) return event;
+      if (event.data?.source === INCREMENTAL_SOURCE.Input) {
+        protectChange(event.data.id, event.data, 'text');
+      } else if (event.data?.source === INCREMENTAL_SOURCE.Mutation) {
+        for (const addition of event.data.adds ?? []) process(addition.node);
+        for (const change of event.data.attributes ?? []) {
+          if (change.attributes) protectChange(change.id, change.attributes, 'value');
+        }
+      }
+      return event;
+    },
+  };
+}
+
 // The public cache API tolerates missing storage. A recorder needs proof
 // that a write was possible before discarding any in-memory events.
 class RecordingCache extends CacheManager {
@@ -155,7 +250,17 @@ class RecordingCache extends CacheManager {
   async discard(id: string, guard?: RecoveryGuard, unbound = false, snapshot?: CachedChunk[]): Promise<void> {
     for (let attempt = 0; attempt < 2; attempt++) {
       // A different generation must neither be deleted nor marked as delivered.
-      if (await this.deleteRecording(id, snapshot) === 'changed') return;
+      if (!snapshot && guard) {
+        const rows = await this.getSessionChunks(id);
+        for (const row of rows) {
+          const owner = (row as CachedChunk & { recoveryGuard?: RecoveryGuard }).recoveryGuard;
+          if (owner?.sessionId !== id || owner.token !== guard.token) return;
+        }
+        if (rows.length) snapshot = rows;
+      }
+      if (snapshot || !guard) {
+        if (await this.deleteRecording(id, snapshot) === 'changed') return;
+      }
       if (await this.unusedSession(id)) {
         if (unconfirmedDeletes().delete(id) && guard) forgetDiscard(guard);
         return;
@@ -172,8 +277,9 @@ class RecordingCache extends CacheManager {
   }
 
   override async saveChunk(data: Parameters<CacheManager['saveChunk']>[0]): Promise<void> {
-    if (!await this.dbReady || !this.connected) throw new Error('Recording cache unavailable');
     await super.saveChunk(data);
+    // The best-effort public API can skip a write after a version change.
+    if (!this.connected) throw new Error('Recording cache unavailable');
     const id = data.sessionId;
     const user = data.metadata?.user?.userId;
     if (!user || !unconfirmedDeletes().has(id)) return;
@@ -223,7 +329,28 @@ function belongsTo(
 }
 
 
+// Optional host properties may be unavailable or throw in embedded browsers.
+// Read them independently so a metadata failure cannot block a cache owner write.
+function readOptional<T>(read: () => T, fallback: T): T {
+  try { return read() ?? fallback; }
+  catch { return fallback; }
+}
+
+function recordingEnvironment() {
+  return {
+    url: readOptional(() => window.location.href, ''),
+    userAgent: readOptional(() => navigator.userAgent, ''),
+    screenResolution: readOptional(() => `${window.screen.width}x${window.screen.height}`, ''),
+    viewport: {
+      width: readOptional(() => window.innerWidth, 0),
+      height: readOptional(() => window.innerHeight, 0),
+    },
+  };
+}
+
 interface SealedChunk {
+  // Transport transforms can change or omit fields. Only this flag closes the session.
+  isFinal: boolean;
   identityVersion: number;
   chunk: RecordingChunk;
   end: number;
@@ -251,6 +378,7 @@ class UploadState {
   index = 0;
   confirmed = 0;
   cached = 0;
+  cachedConfirmation = 0;
   cachedUser?: string;
   cancelled = false;
 }
@@ -261,7 +389,13 @@ class UploadState {
 export class SessionRecorder {
   private options: SessionRecorderOptions;
   private cacheManager: CacheManager | null = null;
+  // Keep only node identities across pause/resume and new rrweb handles.
+  // A form can toggle visibility while the observer is detached.
+  private readonly passwordFields = new WeakSet<object>();
+  private cacheAllowed?: boolean;
+  private checkingEnabled = false;
 
+  private detaching = false;
   private stopRecordingFn: (() => void) | null = null;
   private events: EventWithTime[] = [];
   private tags: TagInfo[] = [];
@@ -367,11 +501,29 @@ export class SessionRecorder {
       return;
     }
 
-    // 初始化缓存管理器
-    if (this.options.cache?.enabled !== false) {
-      this.cacheManager = new RecordingCache(this.options.cache?.maxItems, this.options.cache?.maxAge);
-      this.recoverCachedRecordings().catch(() => {});
+    if (this.options.cache?.enabled === false) return;
+    if (typeof this.options.enabled !== 'function') {
+      this.configureCache(this.options.enabled !== false);
+    } else if (this.uploadFn) {
+      // Preserve automatic recovery without calling application code inside
+      // the constructor or sampling twice when start/identify runs immediately.
+      void Promise.resolve().then(() => {
+        if (this.cacheAllowed === undefined && !this.disabled) this.isEnabled();
+      }).catch(error => this.emitError(error));
     }
+  }
+
+  private configureCache(allowed: boolean): void {
+    const previous = this.cacheAllowed;
+    this.cacheAllowed = allowed;
+    if (!allowed || this.disabled || this.options.cache?.enabled === false) return;
+    if (this.cacheManager && previous !== false) return;
+    this.cacheManager ??= new RecordingCache(this.options.cache?.maxItems, this.options.cache?.maxAge);
+    void this.recoverCachedRecordings().catch(() => {});
+  }
+
+  private canRecover(): boolean {
+    return !this.disabled && this.cacheAllowed !== false;
   }
 
   /**
@@ -409,7 +561,7 @@ export class SessionRecorder {
    * 安全触发错误回调
    */
   private emitError(error: unknown): void {
-    const err = error instanceof Error ? error : new Error(String(error));
+    const err = diagnosticError(error);
     try {
       this.options.onError?.(err);
     } catch (callbackErr) {
@@ -424,15 +576,23 @@ export class SessionRecorder {
     if (this.disabled) return false;
 
     const enabled = this.options.enabled;
-    if (typeof enabled === 'function') {
-      try {
-        return enabled();
-      } catch (error) {
-        this.log('Error in enabled function:', error);
-        return false;
+    if (typeof enabled !== 'function') return enabled !== false;
+    if (this.checkingEnabled) return false;
+    this.checkingEnabled = true;
+    let allowed = false;
+    try {
+      const result: unknown = enabled();
+      if (result && typeof (result as { then?: unknown }).then === 'function') {
+        void Promise.resolve(result).catch(() => {});
       }
+      allowed = result === true && !this.disabled;
+    } catch (error) {
+      this.log('Error in enabled function:', error);
+    } finally {
+      this.checkingEnabled = false;
     }
-    return enabled !== false;
+    this.configureCache(allowed);
+    return allowed;
   }
 
   /**
@@ -448,20 +608,20 @@ export class SessionRecorder {
    * 自动采集会话元数据
    */
   private collectMetadata(): SessionMetadata {
-    const nav = navigator as any;
-    const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
+    const nav = readOptional(() => navigator as any, undefined);
+    const conn = readOptional(() => nav.connection || nav.mozConnection || nav.webkitConnection, undefined);
 
     return {
-      title: document.title || '',
-      referrer: document.referrer || '',
-      language: navigator.language || '',
-      timezone: Intl?.DateTimeFormat?.()?.resolvedOptions?.()?.timeZone || '',
-      connectionType: conn?.type || 'unknown',
-      connectionEffectiveType: conn?.effectiveType || 'unknown',
-      deviceMemory: nav.deviceMemory || 0,
-      hardwareConcurrency: navigator.hardwareConcurrency || 0,
-      touchSupport: 'ontouchstart' in window || navigator.maxTouchPoints > 0,
-      devicePixelRatio: window.devicePixelRatio || 1,
+      title: readOptional(() => document.title, ''),
+      referrer: readOptional(() => document.referrer, ''),
+      language: readOptional(() => navigator.language, ''),
+      timezone: readOptional(() => Intl.DateTimeFormat().resolvedOptions().timeZone, ''),
+      connectionType: readOptional(() => conn?.type || 'unknown', 'unknown'),
+      connectionEffectiveType: readOptional(() => conn?.effectiveType || 'unknown', 'unknown'),
+      deviceMemory: readOptional(() => nav.deviceMemory || 0, 0),
+      hardwareConcurrency: readOptional(() => navigator.hardwareConcurrency || 0, 0),
+      touchSupport: readOptional(() => 'ontouchstart' in window || navigator.maxTouchPoints > 0, false),
+      devicePixelRatio: readOptional(() => window.devicePixelRatio || 1, 1),
     };
   }
 
@@ -471,7 +631,7 @@ export class SessionRecorder {
    * 开始监听路由变化
    */
   private startRouteTracking(): void {
-    this.currentUrl = window.location.href;
+    this.currentUrl = readOptional(() => window.location.href, '');
 
     const observe = () => {
       try { this.onRouteChange(window.location.href); } catch { /* isolate diagnostics */ }
@@ -501,7 +661,7 @@ export class SessionRecorder {
 
     // 同时作为 tag 记录，方便回放时定位
     try {
-      record.addCustomEvent('sigillum-route-change', change);
+      record.addCustomEvent('sigillum-route-change', { ...change });
     } catch {
       // 静默处理
     }
@@ -577,7 +737,7 @@ export class SessionRecorder {
       inputCount: this.inputCount,
       scrollCount: this.scrollCount,
       routeChangeCount: this.routeChanges.length,
-      routeChanges: [...this.routeChanges],
+      routeChanges: this.getRouteChanges(),
       tagCount: this.tags.length,
       duration: (() => {
         const now = this.endTime > 0 ? this.endTime : Date.now();
@@ -643,7 +803,7 @@ export class SessionRecorder {
       if (state.pending) {
         const pending = state.pending;
         if (!await this.sendSealed(state, pending)) return false;
-        if (pending.chunk.isFinal) return true;
+        if (pending.isFinal) return true;
       }
       if (identityVersion !== this.identityVersion) return false;
       // A previous attempt may have acknowledged part of the captured range.
@@ -659,7 +819,7 @@ export class SessionRecorder {
         const sealed = this.options.beforeUpload
           ? copyChunk(prepared(this.options.beforeUpload(copyChunk(chunk))))
           : copyChunk(chunk);
-        state.pending = { chunk: sealed, end, identityVersion };
+        state.pending = { chunk: sealed, end, identityVersion, isFinal };
       } catch (error) {
         this.emitError(error);
         return false;
@@ -682,16 +842,21 @@ export class SessionRecorder {
       try {
         const result = await this.uploadFn!(copyChunk(chunk));
         if (this.disabled || state.cancelled) return false;
-        if (result.success) {
+        const decision = uploadDecision(result);
+        if (decision === 'confirmed') {
           state.pending = null;
           state.confirmed = end;
           state.index++;
-          if (state === this.uploads && !chunk.isFinal && this.status !== 'stopped') {
+          if (state === this.uploads && !pending.isFinal && this.status !== 'stopped') {
             this.trimUploadedEvents();
+            // Receipt can arrive after persistence, with no next event to
+            // carry the cursor. Queue behind an existing write if necessary.
+            if (state.cached || this.cacheWrite) this.saveToCache();
           }
           return true;
         }
-        if (!result.shouldRetry) return false;
+        if (decision === 'invalid') this.emitError(new Error('Invalid upload result'));
+        if (decision !== 'retry') return false;
       } catch (error) {
         if (this.disabled || state.cancelled) return false;
         if (attempt >= maxRetries) {
@@ -742,6 +907,8 @@ export class SessionRecorder {
   private buildRrwebOptions(emitter: object): Record<string, any> {
     const rrwebConfig = this.options.rrwebConfig || {};
     const privacy = rrwebConfig.privacy || {};
+    const maskInputOptions = { ...privacy.maskInputOptions };
+    maskInputOptions.password ??= true;
 
     const options: Record<string, any> = {
       emit: (event: EventWithTime) => {
@@ -758,7 +925,7 @@ export class SessionRecorder {
             return;
           }
 
-          this.options.onEventEmit?.(event, this.events.length);
+          this.options.onEventEmit?.(copyChunk(event), this.events.length);
         } catch (err) {
           this.log('Error in emit callback:', err);
         }
@@ -791,7 +958,7 @@ export class SessionRecorder {
       maskTextSelector: privacy.maskTextSelector,
       maskTextFn: privacy.maskTextFn,
       maskAllInputs: privacy.maskAllInputs,
-      maskInputOptions: privacy.maskInputOptions || { password: true },
+      maskInputOptions,
       maskInputFn: privacy.maskInputFn,
       ignoreClass: privacy.ignoreClass || 'rr-ignore',
       ignoreSelector: privacy.ignoreSelector,
@@ -812,7 +979,10 @@ export class SessionRecorder {
       packFn: rrwebConfig.packFn,
 
       // ========== 插件 ==========
-      plugins: rrwebConfig.plugins,
+      plugins: [
+        guardFormDefaults(privacy.maskAllInputs === true, maskInputOptions, this.passwordFields),
+        ...(rrwebConfig.plugins ?? []),
+      ],
 
       // ========== canvas 快照导出 ==========
       dataURLOptions: rrwebConfig.dataURLOptions,
@@ -920,9 +1090,32 @@ export class SessionRecorder {
       // rrweb can emit synchronously before it returns its cleanup handle.
       // Deliver those events with a usable handle and an active cache lease.
       const emit = rrwebOptions.emit as (event: EventWithTime) => void;
+      // rrweb sampling controls frequency, but an omitted sampling option
+      // still emits events. Filter before any user packer makes them opaque.
+      const config = this.options.rrwebConfig;
+      const excluded = new Set<number>();
+      if (config?.recordInput === false) excluded.add(INCREMENTAL_SOURCE.Input);
+      if (config?.recordScroll === false) excluded.add(INCREMENTAL_SOURCE.Scroll);
+      if (config?.recordMedia === false) excluded.add(INCREMENTAL_SOURCE.MediaInteraction);
+      const skip = (event: EventWithTime) =>
+        event?.type === RRWEB_EVENT_TYPE.IncrementalSnapshot && excluded.has(event.data?.source);
+      const skipped = {};
+      const externalEvents = !!config?.plugins?.length || !!config?.packFn;
+      const pack = rrwebOptions.packFn;
+      if (excluded.size && pack) {
+        rrwebOptions.packFn = (event: EventWithTime) => skip(event) ? skipped : pack(event);
+      }
       let initial: EventWithTime[] | null = [];
       rrwebOptions.emit = (event: EventWithTime) => {
         if (this.emitter !== emitter) return;
+        if (excluded.size && (pack ? event === skipped : skip(event))) return;
+        // rrweb may be passing through an object owned by an application,
+        // a plugin, or a packer. Snapshot at emission, including startup.
+        if (externalEvents || event?.type === RRWEB_EVENT_TYPE.Custom || event?.type === RRWEB_EVENT_TYPE.Plugin) {
+          try { event = copyChunk(event); }
+          catch (error) { this.emitError(error); return; }
+          if (this.emitter !== emitter) return;
+        }
         if (initial) initial.push(event);
         else emit(event);
       };
@@ -1032,17 +1225,29 @@ export class SessionRecorder {
     return this.finishSession(false);
   }
 
+  private detachRecording(): boolean {
+    if (this.detaching) return false;
+    // Detach before calling external code. Cleanup can fail, switch owners
+    // or destroy this instance synchronously.
+    this.emitter = null;
+    const stop = this.stopRecordingFn;
+    this.stopRecordingFn = null;
+    this.detaching = true;
+    try { stop?.(); }
+    catch (error) { this.emitError(error); }
+    finally { this.detaching = false; }
+    return !this.disabled;
+  }
+
   private async finishSession(switching: boolean): Promise<void> {
     if (this.status !== 'recording' && this.status !== 'paused') {
       return;
     }
 
-    // 停止 rrweb 录制
-    this.emitter = null;
-    if (this.stopRecordingFn) {
-      this.stopRecordingFn();
-      this.stopRecordingFn = null;
-    }
+    // A new credential selected by cleanup must never receive this tail.
+    const owner = this.identityVersion;
+    if (!this.detachRecording()) return;
+    if (owner !== this.identityVersion) switching = true;
 
     // 清理定时器，标记缓存停止（防止 in-flight saveChunk 产生幽灵缓存）
     this.clearTimers();
@@ -1129,14 +1334,17 @@ export class SessionRecorder {
       return;
     }
 
-    this.emitter = null;
-    if (this.stopRecordingFn) {
-      this.stopRecordingFn();
-      this.stopRecordingFn = null;
+    const owner = this.identityVersion;
+    if (!this.detachRecording()) return;
+    if (owner !== this.identityVersion) {
+      const next = this.pendingIdentity;
+      this.closeForSwitch();
+      if (this.disabled || this.getStatus() !== 'stopped' || this.pendingIdentity !== next) return;
+      this.beginSession();
     }
-
     this.clearTimers();
     this.stopRouteTracking();
+    this.unregisterUnloadHandler();
     this.pausedAt = Date.now();
     this.setStatus('paused');
     this.log('Paused recording');
@@ -1178,10 +1386,7 @@ export class SessionRecorder {
       events,
       tags: [...this.tags],
       startTime: this.startTime,
-      url: window.location.href,
-      userAgent: navigator.userAgent,
-      screenResolution: `${window.screen.width}x${window.screen.height}`,
-      viewport: { width: window.innerWidth, height: window.innerHeight },
+      ...recordingEnvironment(),
       updatedAt: Date.now(),
       lastChunkEventIndex: this.uploads.confirmed,
       chunkIndex: this.uploads.index,
@@ -1194,7 +1399,7 @@ export class SessionRecorder {
    * 每次调用写入一个新的 cache chunk 条目，而非覆盖一个不断膨胀的大条目
    */
   private saveToCache(): void {
-    if (!this.cacheManager || this.events.length === 0 || this.cacheStopped) {
+    if (!this.cacheManager || this.cacheStopped) {
       return;
     }
 
@@ -1207,7 +1412,9 @@ export class SessionRecorder {
     const startAbs = this.lastCachedEventIndex;
     const startRel = startAbs - this.eventBaseOffset;
     const newEvents = this.events.slice(startRel);
-    if (newEvents.length === 0) return;
+    // An empty checkpoint only advances delivery metadata. Never append
+    // another one for a cursor that has already reached durable storage.
+    if (!newEvents.length && this.uploads.cachedConfirmation >= this.uploads.confirmed) return;
 
     const writtenUpToAbs = this.eventBaseOffset + this.events.length;
     const cacheChunkIndex = this.cacheChunkWriteIndex++;
@@ -1225,6 +1432,7 @@ export class SessionRecorder {
     };
     const writing = (typeof ready === 'boolean' ? save(ready) : ready.then(save)).then(() => {
       savingSession.cached = writtenUpToAbs;
+      savingSession.cachedConfirmation = chunk.lastChunkEventIndex;
       savingSession.cachedUser = chunk.metadata?.user?.userId;
       if (this.cacheStopped || savingSession !== this.uploads) return;
       // 已上传但此前因未确认落盘而暂留内存的事件，现在可安全裁剪
@@ -1233,6 +1441,9 @@ export class SessionRecorder {
     }).catch(() => {
       if (this.cacheStopped || savingSession !== this.uploads) return;
       this.lastCachedEventIndex = Math.min(this.lastCachedEventIndex, startAbs);
+      // A failed append must not introduce a gap that invalidates every
+      // later absolute acknowledgement. Never reuse a reserved owner row.
+      if (this.cacheChunkWriteIndex === cacheChunkIndex + 1) this.cacheChunkWriteIndex = cacheChunkIndex;
       this.log('Failed to save cache chunk, will retry next interval');
     }).finally(() => this.finishCacheWrite(writing));
     this.cacheWrite = writing;
@@ -1296,7 +1507,7 @@ export class SessionRecorder {
    * 按缓存块顺序合并事件，保留同一毫秒内的多次操作，跳过已确认部分后分段上传
    */
   private async recoverCachedRecordings(): Promise<void> {
-    if (!this.cacheManager) return;
+    if (!this.cacheManager || !this.canRecover()) return;
 
     const sessions = await this.cacheManager.getAllSessions();
     if (sessions.length === 0) return;
@@ -1310,19 +1521,19 @@ export class SessionRecorder {
 
     for (const session of sessions) {
       const sessionId = session.sessionId;
-      if (this.disabled) return;
+      if (!this.canRecover()) return;
       if (unconfirmedDeletes().has(sessionId)) continue;
       const lease = claimCache(sessionId);
       try {
         const granted = typeof lease.ready === 'boolean' ? lease.ready : await lease.ready;
-        if (!granted || this.disabled) continue;
+        if (!granted || !this.canRecover()) continue;
         const rows = await this.cacheManager.getSessionChunks(sessionId);
         // Cleanup runs concurrently. Recheck retention on every row, including
         // sessions with a fresh tail and expired earlier snapshots.
         const now = Date.now();
         const maxAge = this.options.cache?.maxAge ?? DEFAULT_MAX_AGE;
         const chunks = rows.filter(row => now - row.updatedAt <= maxAge);
-        if (this.disabled) return;
+        if (!this.canRecover()) return;
         // An empty read can also mean a failed transaction. Never delete on it.
         if (!chunks.length) continue;
         // Never combine a conflicting legacy record and a newer stream.
@@ -1340,7 +1551,7 @@ export class SessionRecorder {
         }
         const identityVersion = this.identityVersion;
         const owner = this.currentUser;
-        const stillCurrent = () => !this.disabled && identityVersion === this.identityVersion &&
+        const stillCurrent = () => this.canRecover() && identityVersion === this.identityVersion &&
           owner === this.currentUser;
         const checkpoint = chunks.find(row => 'pendingDelivery' in row);
         const delivery = checkpoint && 'pendingDelivery' in checkpoint ? checkpoint.pendingDelivery : undefined;
@@ -1349,7 +1560,7 @@ export class SessionRecorder {
         chunks.sort((a, b) => a.cacheChunkIndex - b.cacheChunkIndex);
 
         const allEvents: EventWithTime[] = [];
-        const seenTags = new Set<string>();
+        const tagCounts = new Map<string, number>();
         const allTags: TagInfo[] = [];
         const sessionStartTime = chunks[0].startTime;
         let latestUpdatedAt = 0;
@@ -1360,10 +1571,15 @@ export class SessionRecorder {
           // mutations can have the same type and millisecond timestamp.
           for (const event of cached.events) allEvents.push(event);
           if (cached.tags) {
+            // Tags are cumulative snapshots, unlike events. Keep each occurrence
+            // within a row, but don't replay that prefix for every subsequent row.
+            const occurrences = new Map<string, number>();
             for (const tag of cached.tags) {
               const tagKey = `${tag.timestamp}-${tag.name}`;
-              if (!seenTags.has(tagKey)) {
-                seenTags.add(tagKey);
+              const count = (occurrences.get(tagKey) ?? 0) + 1;
+              occurrences.set(tagKey, count);
+              if (count > (tagCounts.get(tagKey) ?? 0)) {
+                tagCounts.set(tagKey, count);
                 allTags.push(tag);
               }
             }
@@ -1374,6 +1590,15 @@ export class SessionRecorder {
         // The confirmation count is absolute. After eviction it cannot be
         // interpreted as an offset into the surviving events.
         const complete = chunks.every((chunk, i) => (chunk.cacheChunkIndex ?? 0) === i);
+        // Legacy rows omit positions. Reject malformed values instead of
+        // coercing them to numbers and deleting an unconfirmed recording.
+        const validPosition = (value: number | undefined) =>
+          value === undefined || (Number.isSafeInteger(value) && value >= 0);
+        if (chunks.some(row => !validPosition(row.lastChunkEventIndex) || !validPosition(row.chunkIndex) ||
+            !validPosition(row.cacheChunkIndex) || (complete && (row.lastChunkEventIndex ?? 0) > allEvents.length))) {
+          this.emitError(new Error('Invalid recording cache position'));
+          continue;
+        }
         const maxLastChunkIdx = complete
           ? Math.max(...chunks.map(c => c.lastChunkEventIndex ?? 0)) : 0;
         const pendingEvents = maxLastChunkIdx > 0 ? allEvents.slice(maxLastChunkIdx) : allEvents;
@@ -1452,12 +1677,14 @@ export class SessionRecorder {
             if (!stillCurrent()) return;
             try {
               const result = await this.uploadFn!(copyChunk(processedChunk));
-              if (this.disabled) return;
-              if (result.success) {
+              if (!this.canRecover()) return;
+              const decision = uploadDecision(result);
+              if (decision === 'confirmed') {
                 success = true;
                 break;
               }
-              if (!result.shouldRetry || retries >= maxRetries) break;
+              if (decision === 'invalid') this.emitError(new Error('Invalid upload result'));
+              if (decision !== 'retry' || retries >= maxRetries) break;
             } catch (error) {
               this.log(`Recovery chunk upload error (attempt ${retries + 1}):`, error);
               if (retries >= maxRetries) break;
@@ -1566,7 +1793,10 @@ export class SessionRecorder {
       if (emitter !== this.emitter || this.status !== 'recording' || this.events.length === 0) return;
 
       // 优先使用 sendBeacon 投递未上传数据
-      if (this.options.beaconUrl && typeof navigator.sendBeacon === 'function') {
+      const url = this.options.beaconUrl;
+      const sendBeacon = url ? readOptional(() => navigator.sendBeacon, undefined) : undefined;
+      if (emitter !== this.emitter) return;
+      if (url && typeof sendBeacon === 'function') {
         try {
           const events = this.events.slice(this.uploads.confirmed - this.eventBaseOffset);
           if (!events.length) return;
@@ -1589,10 +1819,7 @@ export class SessionRecorder {
           }
           const body = new Blob([JSON.stringify(payload)], { type: 'application/json' });
           if (emitter !== this.emitter) return;
-          const sent = navigator.sendBeacon(
-            this.options.beaconUrl,
-            body,
-          );
+          const sent = Reflect.apply(sendBeacon, navigator, [url, body]);
           if (sent) {
             this.log('Page hide, sent via sendBeacon');
             return;
@@ -1611,7 +1838,8 @@ export class SessionRecorder {
 
     if (this.options.saveOnVisibilityHidden === true) {
       this.visibilityHandler = () => {
-        if (emitter === this.emitter && document.visibilityState === 'hidden' && this.status === 'recording' && this.events.length > 0) {
+        const hidden = readOptional(() => document.visibilityState === 'hidden', false);
+        if (emitter === this.emitter && hidden && this.status === 'recording' && this.events.length > 0) {
           this.saveToCache();
           this.log('Visibility hidden, saved to cache');
         }
@@ -1727,10 +1955,23 @@ export class SessionRecorder {
    * 身份信息会写入 metadata 并作为 rrweb 自定义事件记录到时间线
    */
   identify(userId: string, traits?: Record<string, any>): void {
-    if (this.setupControls) {
-      this.setupControls.push(() => this.identify(userId, traits));
-      return;
-    }
+    if (this.disabled) return;
+    const version = this.identityVersion;
+    const session = this.uploads;
+    let failure: unknown;
+    try { if (traits) traits = copyChunk(traits); }
+    catch (error) { traits = undefined; failure = error; }
+    if (session !== this.uploads || version !== this.identityVersion || this.disabled) return;
+    const apply = () => {
+      this.applyIdentity(userId, traits);
+      // Even broken optional fields must not prevent an account switch.
+      if (failure !== undefined) this.emitError(failure);
+    };
+    if (this.setupControls) this.setupControls.push(apply);
+    else apply();
+  }
+
+  private applyIdentity(userId: string, traits?: Record<string, any>): void {
     if (!this.isEnabled()) return;
 
     const previous = this.currentUser;
@@ -1740,6 +1981,12 @@ export class SessionRecorder {
       traits,
       identifiedAt: Date.now(),
     };
+
+    if (this.detaching) {
+      // Keep the outgoing metadata untouched until its owner has been sealed.
+      this.pendingIdentity = identity;
+      return;
+    }
 
     // Unconfirmed anonymous chunks also belong to the old credentials.
     // Reusing their index or retrying them as the new user is unsafe.
@@ -1768,7 +2015,7 @@ export class SessionRecorder {
 
     if (this.status === 'recording') {
       try {
-        record.addCustomEvent('sigillum-identify', { userId, traits });
+        record.addCustomEvent('sigillum-identify', copyChunk({ userId, traits }));
       } catch {
         this.events.push({
           type: 5,
@@ -1809,9 +2056,7 @@ export class SessionRecorder {
    */
   getMetadata(): SessionMetadata | null {
     if (!this.metadata) return null;
-    const metadata = { ...this.metadata };
-    if (metadata.user) metadata.user = { ...metadata.user };
-    return metadata;
+    return copyChunk(this.metadata);
   }
 
   /**
@@ -1826,7 +2071,7 @@ export class SessionRecorder {
    * 获取路由变化历史
    */
   getRouteChanges(): RouteChange[] {
-    return [...this.routeChanges];
+    return this.routeChanges.map(change => ({ ...change }));
   }
 
   /**
@@ -1840,6 +2085,11 @@ export class SessionRecorder {
       return;
     }
 
+    const emitter = this.emitter;
+    if (!emitter) return;
+    try { if (data) data = copyChunk(data); }
+    catch (error) { data = undefined; this.emitError(error); }
+    if (emitter !== this.emitter) return;
     const tag: TagInfo = {
       name,
       data,
@@ -1850,7 +2100,7 @@ export class SessionRecorder {
 
     // 使用 rrweb 原生 API 添加自定义事件
     try {
-      record.addCustomEvent('sigillum-tag', tag);
+      record.addCustomEvent('sigillum-tag', copyChunk(tag));
     } catch (err) {
       // 回退：如果 rrweb 的 addCustomEvent 不可用，手动添加
       this.log('record.addCustomEvent not available, falling back to manual event');
@@ -1903,18 +2153,12 @@ export class SessionRecorder {
 
     const recording: RawRecordingData = {
       sessionId: this.sessionId,
-      events: [...this.events],
+      events: copyChunk(this.events),
       startTime: this.startTime,
       endTime: this.endTime,
       duration: this.endTime - this.startTime,
-      tags: [...this.tags],
-      url: window.location.href,
-      userAgent: navigator.userAgent,
-      screenResolution: `${window.screen.width}x${window.screen.height}`,
-      viewport: {
-        width: window.innerWidth,
-        height: window.innerHeight,
-      },
+      tags: copyChunk(this.tags),
+      ...recordingEnvironment(),
       metadata: this.getMetadata() || undefined,
       summary: this.buildSummary(),
     };
@@ -1938,6 +2182,9 @@ export class SessionRecorder {
       this.log('Cannot clear while recording');
       return;
     }
+    // A paused session has no final delivery. Retire its queued work before
+    // replacing the session. A stop() already in progress still owns its tail.
+    if (this.status === 'paused') this.uploads.cancelled = true;
     this.resetState();
     this.log('Recording data cleared');
   }
@@ -1947,14 +2194,11 @@ export class SessionRecorder {
    * 与 stop() 不同，destroy() 不会尝试上传数据
    */
   destroy(): void {
+    if (this.disabled) return;
     this.disabled = true;
     if (this.cacheManager instanceof RecordingCache) this.cacheManager.dispose(this.cacheWrite, this.switchingWrites);
     this.uploads.cancelled = true;
-    this.emitter = null;
-    if (this.stopRecordingFn) {
-      this.stopRecordingFn();
-      this.stopRecordingFn = null;
-    }
+    this.detachRecording();
     this.clearTimers();
     this.stopRouteTracking();
     this.unregisterUnloadHandler();

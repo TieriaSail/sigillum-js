@@ -17,6 +17,85 @@ describe('EventRecorder', () => {
     recorder = new EventRecorder(options);
   });
 
+  it('isolates masked input, caller-owned traits, metadata and page summaries', async () => {
+    recorder = new EventRecorder({ ...options, maskInputs: true,
+      onEventEmit(event) { if (event.type === 'input') event.data.value = 'secret'; },
+    });
+    recorder.start('wechat');
+    const traits = { account: { group: 'first' } };
+    recorder.captureEvent({ type: 'identify', timestamp: 2, data: { traits } });
+    traits.account.group = 'second';
+    recorder.captureEvent({ type: 'input', timestamp: 3, data: { value: 'secret' } });
+    recorder.captureEvent({ type: 'page_enter', timestamp: 4, data: { from: 'a', page: 'b' } });
+    recorder.getSummary()!.pageChanges[0].to = 'mutated';
+    recorder.getMetadata()!.platform = 'other';
+    await recorder.stop();
+    const result = recorder.exportRecording()!.recording;
+    expect(result.events[1].data.traits).toEqual({ account: { group: 'first' } });
+    expect(result.events[2].data.value).toBe('******');
+    expect(result.metadata?.platform).toBe('wechat');
+    expect(result.summary?.pageChanges[0].to).toBe('b');
+  });
+
+  it('isolates an export while the final chunk and complete upload are pending', async () => {
+    const full = vi.fn().mockResolvedValue({ success: true });
+    recorder = new EventRecorder({ ...options, onUpload: full, chunkedUpload: { enabled: true },
+      onChunkUpload: async () => ({ success: true }),
+    });
+    recorder.start('wechat');
+    const stopped = recorder.stop();
+    const exported = recorder.exportRecording()!.recording;
+    exported.events[0].data.platform = exported.metadata!.platform = 'mutated';
+    await stopped;
+    for (const record of [recorder.exportRecording()!.recording, full.mock.calls[0][0].recording]) {
+      expect(record.events[0].data.platform).toBe('wechat');
+      expect(record.metadata.platform).toBe('wechat');
+    }
+  });
+
+  it('isolates an unserializable event without losing the rest of an upload', async () => {
+    const full = vi.fn().mockResolvedValue({ success: true });
+    const onError = vi.fn(() => { throw Error('diagnostic'); });
+    recorder = new EventRecorder({ ...options, onError, onUpload: full });
+    recorder.start('wechat');
+    const data: Record<string, unknown> = {};
+    data.loop = data;
+    recorder.captureEvent({ type: 'identify', timestamp: 2, data });
+    recorder.captureEvent({ type: 'tap', timestamp: 3, data: {} });
+    await recorder.stop();
+    expect(onError).toHaveBeenCalledOnce();
+    expect(full.mock.calls[0][0].recording.events.map((e: TrackEvent) => e.type))
+      .toEqual(['session_start', 'tap', 'session_end']);
+  });
+
+  it('leaves no timer from a synchronous pause-resume during setup', async () => {
+    const send = vi.fn().mockResolvedValue({ success: true });
+    recorder = new EventRecorder({ ...options,
+      chunkedUpload: { enabled: true, interval: 500 }, onChunkUpload: send,
+      onEventEmit(event) {
+        if (event.type === 'session_start') { recorder.pause(); recorder.resume(); }
+      },
+    });
+    const initial = vi.getTimerCount();
+    recorder.start('wechat');
+    await recorder.stop();
+    expect(vi.getTimerCount()).toBe(initial);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it('emits one terminal event even when its callback calls stop', async () => {
+    const full = vi.fn().mockResolvedValue({ success: true });
+    recorder = new EventRecorder({ ...options, maxDuration: 25, onUpload: full,
+      onEventEmit(event) { if (event.type === 'session_end') void recorder.stop(); },
+    });
+    recorder.start('wechat');
+    await vi.advanceTimersByTimeAsync(25);
+    expect(full).toHaveBeenCalledOnce();
+    expect(full.mock.calls[0][0].recording.events.map((e: TrackEvent) => e.type))
+      .toEqual(['session_start', 'session_end']);
+    expect(full.mock.calls[0][0].recording.events[1].data.reason).toBe('max_duration');
+  });
+
   it.each(['in flight', 'backoff', 'restart'])('guards late uploads after %s', async phase => {
     let finish!: () => void;
     const chunk = vi.fn().mockResolvedValue({ success: true }).mockImplementationOnce(

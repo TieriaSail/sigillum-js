@@ -54,11 +54,11 @@ import { getRecorder } from 'sigillum-js';
 
 const recorder = getRecorder({
   onUpload: async (chunk) => {
-    await fetch('/api/recordings', {
+    const response = await fetch('/api/recordings', {
       method: 'POST',
       body: JSON.stringify(chunk),
     });
-    return { success: true };
+    return { success: response.ok, shouldRetry: response.status >= 500 };
   },
   chunkedUpload: { enabled: true, interval: 60000 },
 });
@@ -70,6 +70,24 @@ await recorder.stop();
 ```
 
 就这样。录制器自动捕获所有用户操作 —— 鼠标移动、滚动、输入和路由跳转。所有上传走统一的 `onUpload` 回调 —— 无论是定时分段、停止时的最终上传，还是崩溃恢复。
+
+### 上传确认与采集范围
+
+示例假设服务端只在保存成功时返回 2xx。如果接口还返回业务状态，请先校验业务回执。Web、微信和 Taro 都只接受布尔值 `success: true`。字符串 `"false"` 或数字 `1` 属于无效回执，不推进确认位置。返回失败时，只有 `shouldRetry: true` 才请求本次投递的退避重试。未确认的分段仍可在下一次投递或停止时重发。`await recorder.stop()` 等待收尾，服务端仍需按会话与段号去重并确认保存结果。
+
+`enabled: false` 会阻止自动恢复缓存和启动录制。函数必须同步返回布尔值。配置缓存和上传后，如果没有立即调用 `start()` 或 `identify()`，录制器可能在构造后的微任务中判断启用条件。立即调用这两个方法之一时复用首次判断。稍后重新判断通过可启动恢复。采样建议使用稳定结果。只修改外部变量不会中止正在进行的录制，也不能撤回已交给业务的请求。需要结束录制且不触发最终上传时调用 `destroy()`。
+
+`maskAllInputs: true` 也会遮盖隐藏框、复选框和单选框的值，保留选中状态。同一个录制器识别出密码框后，即使暂停或重新开始期间将同一 DOM 节点切为明文，也会保护该字段。新建的普通文本框无法自动识别为密码框。敏感区域请提前整体屏蔽。
+
+Web 配置 `rrwebConfig: { privacy: { maskInputOptions: { email: true } } }` 会在默认遮盖密码的基础上增加邮箱。显式 `password: false` 仍会关闭这项默认保护。兼容旧版时请明确写上 `password: true`。已清空的受保护输入框和文本域不会再通过快照或新增节点带出旧默认值。本次修复只影响新录制，已有缓存和已上传数据需单独检查。敏感表单建议屏蔽整个容器，或在显示前暂停录制。
+
+Web 的 `rrwebConfig.recordInput`、`recordScroll` 和 `recordMedia` 设置为 `false` 时，对应增量事件会在压缩、缓存及上传前被过滤。完整 DOM 快照、DOM 变更及自定义插件仍须单独评估。敏感页面建议先限制采集范围，并在 `rrwebConfig.privacy` 中配置 `maskAllInputs: true` 及所需的屏蔽选择器。
+
+请用 `beforeUpload` 处理 Web 上传数据。`onEventEmit`、查询方法和导出接口返回独立副本。缓存先写入、服务端后确认时，SDK 会补写确认位置。进程中断或存储失败仍可能导致重复投递。
+
+录制器沿用 2.x 的上传格式。`fieldMapping` 不会自动重命名 `onUpload` 收到的字段。可在 `beforeUpload` 中同步添加字段，在 `onUpload` 中按后端约定序列化。请保留 `sessionId`、`chunkIndex` 和 `isFinal` 的语义，只有服务端确认接收后才返回 `{ success: true }`。上传失败请抛出 `Error` 或返回失败回执。重试后仍有新事件时，SDK 会按原始分段继续上传。
+
+已知账号建议在 `start()` 前调用 `identify()`。宿主拒绝读取可选的屏幕或网络信息时，录制器会为相应字段使用默认值。恢复时会保留同一毫秒内添加的多个同名标签。旧版本留下的匿名缓存无法由 SDK 推断历史归属，升级前请按应用的数据保留规则处理。
 
 ### 纯本地模式（不上传）
 
@@ -105,8 +123,8 @@ import { useAutoRecord } from 'sigillum-js/react';
 function App() {
   const { status, sessionId, addTag, identify } = useAutoRecord({
     onUpload: async (chunk) => {
-      await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(chunk) });
-      return { success: true };
+      const response = await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(chunk) });
+      return { success: response.ok, shouldRetry: response.status >= 500 };
     },
     chunkedUpload: { enabled: true, interval: 60000 },
   });
@@ -129,8 +147,8 @@ import { createSigillumPlugin } from 'sigillum-js/vue';
 const app = createApp(App);
 app.use(createSigillumPlugin({
   onUpload: async (chunk) => {
-    await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(chunk) });
-    return { success: true };
+    const response = await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(chunk) });
+    return { success: response.ok, shouldRetry: response.status >= 500 };
   },
   chunkedUpload: { enabled: true, interval: 60000 },
   autoStart: true,
@@ -163,6 +181,16 @@ import { ReplayPlayer, ReplayPage } from 'sigillum-js/ui';
 
 // 完整页面（含会话信息）
 <ReplayPage data={recordingData} showInfo={true} />
+```
+
+可以省略 `config`。更换回调或重复传入数值相同的倍速等简单配置时，播放器会继续使用原实例。无关渲染时请保持录像、字段映射、嵌套配置和解包函数的引用稳定。常规回放请传入包含页面元信息和完整快照的 rrweb 录像。加载失败后传入新的录像对象，即可在原组件内重试。
+
+取消拖动、窗口失焦或换录像后，旧的进度条拖动立即结束。空 Web 录像显示无数据。小程序行为回放可将原始录像或其信封传给 `ActionChainPlayer`。暂停后保留距下个动作的剩余时间，调速后重新计算等待时间。播放按钮可放在表单中。
+
+```tsx
+import { ActionChainPlayer } from 'sigillum-js/replay';
+
+<ActionChainPlayer data={miniAppRecording} speed={2} />
 ```
 
 > **无需引入任何 CSS。** 播放器直接驱动 **rrweb 核心 `Replayer`**（自带轻量控制条：播放/暂停、可拖拽进度、时间、倍速），并自动注入回放所需的少量样式。你无需安装 `rrweb-player`，也无需 import 任何 `*.css`。
@@ -209,31 +237,31 @@ import { ReplayPlayer, ReplayPage } from 'sigillum-js/ui';
 
 ```typescript
 const recorder = getRecorder(options);
-
-// 生命周期
+recorder.identify(userId);
 recorder.start();
-await recorder.stop();
+recorder.addTag('checkout');
 recorder.pause();
 recorder.resume();
 
-// 数据
-recorder.exportRecording();     // 停止后导出（事件 + 元数据 + 行为摘要）
-recorder.clearRecording();      // 释放内存
-
-// 标记 & 用户身份
-recorder.addTag(name, data);
-recorder.identify(userId, traits?);
-
-// 状态
 recorder.getStatus();           // 'idle' | 'recording' | 'paused' | 'stopped'
 recorder.getSessionId();
 recorder.getEventCount();
 recorder.getEstimatedSize();
 recorder.getSummary();          // { clickCount, inputCount, scrollCount, routeChanges, ... }
 
-// 销毁
+await recorder.stop();
+const exported = recorder.exportRecording();
+recorder.clearRecording();
 recorder.destroy();
 resetRecorder();
+```
+
+暂停后调用 `clearRecording()` 会清空内存，并取消该会话尚未发送的分段和后续重试。单独 `pause()` 不取消重试。已经交给应用的请求无法撤回，已有本地缓存不会被此方法删除。`stop()` 已经开始的最终上传会继续，请在切换凭据前等待它完成。
+
+```ts
+// 仅放弃当前内存录制。应独立处理历史缓存的保留和删除。
+recorder.pause();
+recorder.clearRecording();
 ```
 
 **Web 录制与账号切换**
@@ -261,16 +289,17 @@ const recorder = getRecorder({
   // 统一上传回调（可选 — 不提供则为纯本地模式）
   // 定时分段、最终上传、崩溃恢复 —— 全部走同一个回调
   onUpload: async (chunk) => {
-    // chunk.sessionId, chunk.chunkIndex, chunk.isFinal, chunk.events, ...
-    return { success: true };
+    const { sessionId, events, ...rest } = chunk;
+    const body = JSON.stringify({ ...rest, id: sessionId, content: JSON.stringify(events) });
+    const response = await fetch('/api/recordings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+    });
+    return { success: response.ok, shouldRetry: response.status >= 500 };
   },
-
-  // 字段映射（适配后端数据结构）
-  fieldMapping: [['sessionId', 'id'], ['events', 'content', JSON.stringify, JSON.parse]],
-  beforeUpload: (chunk) => ({ ...chunk, userId: getCurrentUserId() }),
+  beforeUpload: (chunk) => ({ ...chunk, client: 'web' }),
 
   // 启用条件
-  enabled: () => user.isVIP || Math.random() < 0.1,
+  enabled: user.isVIP || Math.random() < 0.1,
 
   // 防崩溃缓存（增量写入 — 每次仅保存新事件）
   cache: { enabled: true, saveInterval: 5000, maxItems: 10, maxAge: 604800000 },
@@ -386,10 +415,12 @@ v2.0 为小程序环境（rrweb 无法工作）提供语义化用户行为追踪
 
 - **三档监控预设** — `lite`（仅点击+页面）、`standard`（+ 输入、滚动、滑动）、`full`（+ 触摸流、滚动深度）
 - **可配置节流** — 按事件类型设置节流间隔，通过 `monitoring.throttle` 覆盖
-- **隐私保护可配** — `maskInputs: true` 在输入值离开设备前进行脱敏（详见[隐私保护](./docs/miniapp-guide.zh_CN.md#隐私保护)）
+- **隐私保护可配** — `maskInputs: true` 遮蔽输入和已知表单事件的值字段（详见[隐私保护](./docs/miniapp-guide.zh_CN.md#隐私保护)）
 - **语义化行为链回放** — `buildActionChain()` + `ActionChainPlayer` 提供人类可读的会话回顾
 - **Taro 自动采集** — 零手动埋点，monkey-patch `dispatchEvent`
 - **统一录制协议** — `SigillumRecording` 信封格式，自动识别 Web / 小程序数据来源
+
+**录制边界**　手动 `pause()` 后须由业务调用 `resume()`。切换账户前先在旧凭据下 `await recorder.stop()`，换凭据后再 `start()` 并 `identify()`。小程序的 `onUpload` 发送完整录像，`onChunkUpload` 配合 `chunkedUpload.enabled` 发送分段。两者同时配置会发送两种数据。Web 录制暂停时释放路由和页面卸载监听，恢复后重新挂载。清理失败通过 `onError` 报告。
 
 > 详见[小程序集成指南](./docs/miniapp-guide.zh_CN.md)。
 

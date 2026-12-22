@@ -26,7 +26,11 @@ export class TimelinePlayer {
   private totalDuration = 0;
   private currentIndex = 0;
   private playbackStart = 0;
+  // Recording milliseconds, independent of the current playback speed.
   private pauseOffset = 0;
+  private generation = 0;
+  private ticking = false;
+  private reportedTime?: number;
   private rafId: ReturnType<typeof requestAnimationFrame> | null = null;
 
   private onEvent?: (event: TrackEvent, index: number) => void;
@@ -54,58 +58,51 @@ export class TimelinePlayer {
       this.pauseOffset = 0;
     }
 
-    this.playbackStart = Date.now() - this.pauseOffset;
+    this.playbackStart = Date.now();
+    const generation = ++this.generation;
     this.setStatus('playing');
-    this.tick();
+    this.tick(generation);
   }
 
   pause(): void {
     if (this.status !== 'playing') return;
-    this.pauseOffset = Date.now() - this.playbackStart;
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
+    this.pauseOffset = this.getCurrentTime();
+    this.cancelFrame();
     this.setStatus('paused');
   }
 
   seekTo(timeMs: number): void {
+    if (typeof timeMs !== 'number' || Number.isNaN(timeMs)) return;
     const clampedTime = Math.max(0, Math.min(timeMs, this.totalDuration));
-    this.pauseOffset = clampedTime / this.speed;
-    this.playbackStart = Date.now() - this.pauseOffset;
+    if (this.reportedTime === clampedTime) return;
+    this.cancelFrame();
+    const generation = this.generation;
+    this.pauseOffset = clampedTime;
+    this.playbackStart = Date.now();
 
     const targetTimestamp = this.startTimestamp + clampedTime;
-
     this.currentIndex = 0;
     for (let i = 0; i < this.events.length; i++) {
       if (this.events[i].timestamp > targetTimestamp) break;
       this.currentIndex = i;
     }
 
-    if (this.status === 'finished') {
-      this.setStatus('paused');
-    }
-
-    this.onProgress?.(clampedTime, this.totalDuration);
-
+    if (this.status === 'finished') this.setStatus('paused');
+    if (generation !== this.generation) return;
     if (this.status === 'playing') {
-      if (this.rafId !== null) {
-        cancelAnimationFrame(this.rafId);
-      }
-      this.tick();
+      this.tick(generation);
+    } else {
+      this.reportProgress(clampedTime);
     }
   }
 
   setSpeed(speed: number): void {
     if (!Number.isFinite(speed) || speed <= 0) return;
-    const currentTime = this.getCurrentTime();
-    this.speed = speed;
     if (this.status === 'playing') {
-      this.pauseOffset = currentTime / this.speed;
-      this.playbackStart = Date.now() - this.pauseOffset;
-    } else if (this.status === 'paused') {
-      this.pauseOffset = currentTime / this.speed;
+      this.pauseOffset = this.getCurrentTime();
+      this.playbackStart = Date.now();
     }
+    this.speed = speed;
   }
 
   getStatus(): TimelinePlayerStatus {
@@ -117,11 +114,10 @@ export class TimelinePlayer {
   }
 
   getCurrentTime(): number {
-    if (this.status === 'idle') return 0;
     if (this.status === 'finished') return this.totalDuration;
-    if (this.status === 'paused') return Math.min(this.pauseOffset * this.speed, this.totalDuration);
-    const elapsed = (Date.now() - this.playbackStart) * this.speed;
-    return Math.min(elapsed, this.totalDuration);
+    if (this.status !== 'playing') return this.pauseOffset;
+    const elapsed = Math.max(0, Date.now() - this.playbackStart);
+    return Math.min(this.pauseOffset + elapsed * this.speed, this.totalDuration);
   }
 
   getEvents(): TrackEvent[] {
@@ -129,40 +125,65 @@ export class TimelinePlayer {
   }
 
   destroy(): void {
+    this.cancelFrame();
+    this.pauseOffset = 0;
+    this.currentIndex = 0;
+    this.setStatus('idle');
+  }
+
+  private reportProgress(time: number): void {
+    if (this.reportedTime !== undefined) return;
+    this.reportedTime = time;
+    try {
+      this.onProgress?.(time, this.totalDuration);
+    } finally {
+      this.reportedTime = undefined;
+    }
+  }
+
+  private cancelFrame(): void {
+    this.generation++;
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
-    this.setStatus('idle');
   }
 
-  // ==================== 内部 ====================
+  private schedule(generation: number): void {
+    this.rafId = requestAnimationFrame(() => {
+      if (generation !== this.generation) return;
+      this.rafId = null;
+      this.tick(generation);
+    });
+  }
 
-  private tick = (): void => {
-    if (this.status !== 'playing') return;
-
-    const elapsed = (Date.now() - this.playbackStart) * this.speed;
-    const currentTimestamp = this.startTimestamp + elapsed;
-
-    while (this.currentIndex < this.events.length) {
-      const event = this.events[this.currentIndex];
-      if (event.timestamp <= currentTimestamp) {
-        this.onEvent?.(event, this.currentIndex);
-        this.currentIndex++;
-      } else {
-        break;
-      }
-    }
-
-    this.onProgress?.(Math.min(elapsed, this.totalDuration), this.totalDuration);
-
-    if (elapsed >= this.totalDuration) {
-      this.setStatus('finished');
+  private tick(generation: number): void {
+    if (generation !== this.generation || this.status !== 'playing') return;
+    // A user callback can seek or restart. Never recurse into the old batch.
+    if (this.ticking) {
+      this.schedule(generation);
       return;
     }
+    this.ticking = true;
+    try {
+      const elapsed = this.getCurrentTime();
+      const currentTimestamp = this.startTimestamp + elapsed;
+      while (this.currentIndex < this.events.length) {
+        const event = this.events[this.currentIndex];
+        if (event.timestamp > currentTimestamp) break;
+        const index = this.currentIndex++;
+        this.onEvent?.(event, index);
+        if (generation !== this.generation) return;
+      }
 
-    this.rafId = requestAnimationFrame(this.tick);
-  };
+      this.reportProgress(elapsed);
+      if (generation !== this.generation) return;
+      if (elapsed >= this.totalDuration) this.setStatus('finished');
+      else this.schedule(generation);
+    } finally {
+      this.ticking = false;
+    }
+  }
 
   private setStatus(status: TimelinePlayerStatus): void {
     const prev = this.status;

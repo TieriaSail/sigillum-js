@@ -36,6 +36,19 @@ describe('CacheManager', () => {
     updatedAt: updatedAt ?? startTime + 500,
   });
 
+  it('treats a denied storage getter as unavailable', async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB')!;
+    Object.defineProperty(globalThis, 'indexedDB', {
+      configurable: true, get() { throw new DOMException('Denied', 'SecurityError'); },
+    });
+    try {
+      const denied = new CacheManager();
+      await expect((denied as any).dbReady).resolves.toBe(false);
+      await expect(denied.getAll()).resolves.toEqual([]);
+      await expect(denied.saveChunk(makeChunk('disabled', 0))).resolves.toBeUndefined();
+    } finally { Object.defineProperty(globalThis, 'indexedDB', descriptor); }
+  });
+
   describe('rolling upgrades', () => {
     let old: IDBDatabase;
     let current: CacheManager;
@@ -54,6 +67,17 @@ describe('CacheManager', () => {
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
+
+    // Await the recorder's own discovery. A second recovery can lose the
+    // cache lease to the constructor and return before any upload starts.
+    function startRecovery(onUpload: () => Promise<{ success: boolean }>) {
+      const recover = vi.spyOn(SessionRecorder.prototype as any, 'recoverCachedRecordings');
+      try {
+        const recorder = new SessionRecorder({ cache: { enabled: true }, onUpload });
+        expect(recover).toHaveBeenCalledOnce();
+        return { recorder, ready: recover.mock.results[0].value as Promise<void> };
+      } finally { recover.mockRestore(); }
+    }
 
     beforeEach(async () => {
       vi.stubGlobal('indexedDB', new IDBFactory());
@@ -76,6 +100,76 @@ describe('CacheManager', () => {
       vi.unstubAllGlobals();
     });
 
+    it.each(['previous', 'current'])('keeps a refreshed %s row during expiry', async source => {
+      await current.getAll();
+      const internal = current as any;
+      const db: IDBDatabase = source === 'previous' ? old : internal.db;
+      const tx = db.transaction('recordings', 'readwrite');
+      tx.objectStore('recordings').put({
+        ...makeChunk(source, 0), id: source + ':0', updatedAt: 1,
+      });
+      await new Promise<void>(resolve => { tx.oncomplete = () => resolve(); });
+      const remove = internal.deleteRows.bind(current);
+      const intercepted = vi.spyOn(internal, 'deleteRows').mockImplementationOnce(async (...args) => {
+        if (source === 'previous') await put(source);
+        else await current.saveChunk(makeChunk(source, 0));
+        await remove(...args);
+      });
+      await current.getAll();
+      expect(intercepted).toHaveBeenCalledOnce();
+      expect(await current.getSessionChunks(source)).toHaveLength(1);
+    });
+
+    it.each(['append', 'replace'] as const)('preserves a current writer’s %s during recovery', async mode => {
+      await current.deleteSession('previous');
+      await current.saveChunk(makeChunk('live', 0));
+      const upload = vi.fn(async () => {
+        await current.saveChunk(makeChunk('live', mode === 'append' ? 1 : 0, 2000));
+        return { success: true };
+      });
+      const { recorder, ready } = startRecovery(upload);
+      try {
+        await ready;
+        expect(upload).toHaveBeenCalledOnce();
+        expect((await current.getSessionChunks('live')).map(row => row.startTime).sort())
+          .toEqual(mode === 'append' ? [1000, 2000] : [2000]);
+      } finally { recorder.destroy(); }
+    });
+
+    it('preserves a same-time binary replacement in the previous cache', async () => {
+      const write = async (byte: number) => {
+        const tx = old.transaction('recordings', 'readwrite');
+        tx.objectStore('recordings').put({
+          ...makeChunk('previous', 0), id: 'previous:0', updatedAt: updated,
+          events: [{ type: 2, timestamp: 1, data: { bytes: new Uint8Array([byte]).buffer } }],
+        });
+        await new Promise<void>(resolve => { tx.oncomplete = () => resolve(); });
+      };
+      const updated = Date.now();
+      await write(1);
+      const upload = vi.fn(async () => { await write(2); return { success: true }; });
+      const { recorder, ready } = startRecovery(upload);
+      try {
+        await ready;
+        expect(upload).toHaveBeenCalledOnce();
+        expect(await previousKeys()).toEqual(['previous:0']);
+      } finally { recorder.destroy(); }
+    });
+
+    it('defers a mismatched cache guard without exposing or deleting the recording', async () => {
+      await current.deleteSession('previous');
+      const row = { ...makeChunk('guarded', 0),
+        recoveryGuard: { sessionId: 'different', token: 'a'.repeat(32) } };
+      await current.saveChunk(row);
+      const upload = vi.fn().mockResolvedValue({ success: true });
+      const { recorder, ready } = startRecovery(upload);
+      try {
+        await ready;
+        expect(upload).not.toHaveBeenCalled();
+        expect(await current.getSessionChunks('guarded')).toHaveLength(1);
+      } finally { recorder.destroy(); }
+    });
+
     it('keeps newly cached recordings invisible to a previous reader', async () => {
       await current.saveChunk(makeChunk('current', 0));
       expect(await previousKeys()).toEqual(['previous:0']);
@@ -90,9 +184,9 @@ describe('CacheManager', () => {
       await put('overlap', 1);
       await current.deleteSession('previous');
       const upload = vi.fn().mockResolvedValue({ success: true });
-      const recorder = new SessionRecorder({ cache: { enabled: true }, onUpload: upload });
+      const { recorder, ready } = startRecovery(upload);
       try {
-        await (recorder as any).recoverCachedRecordings();
+        await ready;
         expect(upload).not.toHaveBeenCalled();
         expect(await current.getSessionChunks('overlap')).toEqual([]);
         await current.deleteSession('overlap');
@@ -127,13 +221,9 @@ describe('CacheManager', () => {
         }
         return { success: true };
       });
-      const recorder = new SessionRecorder({ cache: { enabled: true } });
+      const { recorder, ready } = startRecovery(upload);
       try {
-        const store = (recorder as any).cacheManager;
-        await store.dbReady;
-        await new Promise(resolve => setTimeout(resolve, 10));
-        (recorder as any).uploadFn = upload;
-        await (recorder as any).recoverCachedRecordings();
+        await ready;
         expect(upload).toHaveBeenCalledOnce();
         const rows = await current.getSessionChunks('previous');
         if (mode === 'append') expect(rows.map(r => r.cacheChunkIndex)).toContain(1);

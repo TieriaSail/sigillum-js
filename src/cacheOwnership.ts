@@ -139,11 +139,11 @@ export function recoveryDecision(
   let unguarded = false;
   for (const row of rows) {
     const current = row.recoveryGuard;
-    if (!current || current.sessionId !== id) {
+    if (current === undefined) {
       unguarded = true;
       continue;
     }
-    if (typeof current.token !== 'string' || !/^[0-9a-f]{32}$/.test(current.token) ||
+    if (!current || current.sessionId !== id || typeof current.token !== 'string' || !/^[0-9a-f]{32}$/.test(current.token) ||
         (guard && guard.token !== current.token)) {
       return { action: 'skip' };
     }

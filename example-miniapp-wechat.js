@@ -30,7 +30,13 @@ App({
     // 各预设的 scroll 节流：full=100ms, standard=300ms, lite=1000ms
     // 可通过 throttle 覆盖，如 throttle: { scroll: 500 } 降低滚动事件频率
     this.recorder = createMiniAppRecorder({
-      monitoring: { preset: 'full' },
+      maskInputs: true,
+      monitoring: {
+        preset: 'full',
+        // 可加 capture: { pageLifecycle: false } 关闭自动页面事件。
+        // 过滤器接收遮盖前的副本。这里单独排除滚动深度汇总。
+        eventFilter: event => event.type !== 'scroll_depth',
+      },
 
       // data 是 SigillumRecording 信封格式，包含 sigillum/schemaVersion/source/recording 等字段
       // 后端可通过 data.source 区分 web / miniapp，选择不同的存储和回放策略
@@ -127,8 +133,15 @@ Page({
 // ==================== 用户登录后关联身份 ====================
 
 function onLoginSuccess(userInfo) {
-  getSigillum()?.identify(userInfo.userId, {
-    name: userInfo.nickname,
-    avatar: userInfo.avatarUrl,
-  });
+  // 使用业务生成的匿名标识，不传昵称和头像。
+  getSigillum()?.identify(userInfo.anonymousId);
+}
+
+// 在旧凭据仍有效时调用，切换期间由业务串行管理录制。
+async function switchAccount(changeCredentials, nextAnonymousId) {
+  const recorder = getSigillum();
+  await recorder?.stop();
+  await changeCredentials();
+  recorder?.start();
+  recorder?.identify(nextAnonymousId);
 }

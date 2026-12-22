@@ -55,11 +55,11 @@ import { getRecorder } from 'sigillum-js';
 
 const recorder = getRecorder({
   onUpload: async (chunk) => {
-    await fetch('/api/recordings', {
+    const response = await fetch('/api/recordings', {
       method: 'POST',
       body: JSON.stringify(chunk),
     });
-    return { success: true };
+    return { success: response.ok, shouldRetry: response.status >= 500 };
   },
   chunkedUpload: { enabled: true, interval: 60000 },
 });
@@ -71,6 +71,24 @@ await recorder.stop();
 ```
 
 That's it. The recorder captures everything automatically — mouse movement, scrolling, inputs, and route changes. All uploads go through a single `onUpload` callback — whether it's a timed chunk, final upload on stop, or crash recovery.
+
+### Upload confirmation and capture scope
+
+These examples assume HTTP 2xx means the server saved the recording. If the endpoint also returns an application status, verify it first. Web, WeChat and Taro accept only boolean `success: true`. Strings such as `"false"` and numbers such as `1` are invalid receipts and leave the cursor unchanged. On a failed response, only `shouldRetry: true` requests backoff during that attempt. A later delivery or stop may resend an unconfirmed segment. Awaiting `stop()` waits for shutdown. Confirm storage on the server and deduplicate by session and segment.
+
+`enabled: false` prevents automatic cache recovery and recording startup. A function must return a synchronous boolean. When caching and upload are configured, an idle recorder can evaluate the function in a microtask after construction. Calling `start()` or `identify()` immediately supplies that first decision. A later successful check can begin recovery. Use a stable decision for sampling. Changing an external variable alone cannot stop an active recorder or withdraw an upload already in progress. Call `destroy()` to end capture without starting a final upload.
+
+`maskAllInputs: true` also masks hidden, checkbox and radio input values. The checked state is still recorded. Once the recorder observes a password input, showing its value on the same DOM node is protected even across pause and restart. It cannot infer a password from a new plain text field. Block sensitive containers before recording.
+
+Web password masking stays enabled when you add another type, for example `rrwebConfig: { privacy: { maskInputOptions: { email: true } } }`. Explicit `password: false` still opts out of this default. Keep `password: true` explicit when supporting older releases. Cleared masked inputs and textareas no longer send stale defaults through snapshots or added nodes. These protections apply to new recordings. Review previously cached and uploaded data separately. For sensitive forms, block the container or pause recording before the form is shown.
+
+Set `recordInput`, `recordScroll` or `recordMedia` to `false` under `rrwebConfig` to filter the corresponding incremental events before packing, caching and upload. Review full DOM snapshots, DOM mutations and custom plugins separately. Limit capture on sensitive pages and configure `maskAllInputs: true` and appropriate blocking selectors under `rrwebConfig.privacy`.
+
+Use `beforeUpload` to transform Web uploads. `onEventEmit`, inspection methods and exports provide independent snapshots. A receipt arriving after local persistence triggers a checkpoint. Process interruption or failed storage can still cause redelivery.
+
+Web uploads keep the 2.x format. `fieldMapping` does not rename fields passed to `onUpload`. Add fields synchronously in `beforeUpload` and serialize for your backend in `onUpload`. Preserve the meaning of `sessionId`, `chunkIndex` and `isFinal`. Return `{ success: true }` only after server confirmation. Throw an `Error` or return a failure result on failure. After a retry, the recorder uses the original segment boundaries to send remaining events.
+
+If the account is known, call `identify()` before `start()`. Unavailable optional screen or network data falls back to defaults. Recovery preserves repeated tags with the same name and millisecond timestamp. The SDK cannot infer the owner of anonymous data cached by older releases. Review it under your retention policy before upgrading.
 
 ### Local-only mode (no upload)
 
@@ -106,8 +124,8 @@ import { useAutoRecord } from 'sigillum-js/react';
 function App() {
   const { status, sessionId, addTag, identify } = useAutoRecord({
     onUpload: async (chunk) => {
-      await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(chunk) });
-      return { success: true };
+      const response = await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(chunk) });
+      return { success: response.ok, shouldRetry: response.status >= 500 };
     },
     chunkedUpload: { enabled: true, interval: 60000 },
   });
@@ -130,8 +148,8 @@ import { createSigillumPlugin } from 'sigillum-js/vue';
 const app = createApp(App);
 app.use(createSigillumPlugin({
   onUpload: async (chunk) => {
-    await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(chunk) });
-    return { success: true };
+    const response = await fetch('/api/recordings', { method: 'POST', body: JSON.stringify(chunk) });
+    return { success: response.ok, shouldRetry: response.status >= 500 };
   },
   chunkedUpload: { enabled: true, interval: 60000 },
   autoStart: true,
@@ -164,6 +182,16 @@ import { ReplayPlayer, ReplayPage } from 'sigillum-js/ui';
 
 // Full page with session info
 <ReplayPage data={recordingData} showInfo={true} />
+```
+
+Omitting `config` is supported. Changing callbacks or passing the same scalar options again preserves the player. Keep the recording, field mapping, nested options and unpacker references stable during unrelated renders. For regular playback, pass a complete rrweb recording with metadata and a full snapshot. If loading fails, supply a new recording object to retry in the same component.
+
+A progress drag ends when cancelled, when the window loses focus or when the recording changes. An empty Web recording shows the no-data view. To replay MiniApp actions, pass the raw recording or its envelope to `ActionChainPlayer`. Pausing preserves the remaining wait, and changing speed updates it. The play button can be used inside a form.
+
+```tsx
+import { ActionChainPlayer } from 'sigillum-js/replay';
+
+<ActionChainPlayer data={miniAppRecording} speed={2} />
 ```
 
 > **No CSS import required.** The player drives the **rrweb core `Replayer`** directly (with a built-in lightweight controller: play/pause, draggable progress, time, speed) and auto-injects the small replay stylesheet. You don't need to install `rrweb-player` or import any `*.css`.
@@ -210,31 +238,31 @@ Pass `config` to customize replay behavior. Common rrweb Replayer options are av
 
 ```typescript
 const recorder = getRecorder(options);
-
-// Lifecycle
+recorder.identify(userId);
 recorder.start();
-await recorder.stop();
+recorder.addTag('checkout');
 recorder.pause();
 recorder.resume();
 
-// Data
-recorder.exportRecording();     // Export after stop (events + metadata + summary)
-recorder.clearRecording();      // Free memory
-
-// Tags & Identity
-recorder.addTag(name, data);
-recorder.identify(userId, traits?);
-
-// Status
 recorder.getStatus();           // 'idle' | 'recording' | 'paused' | 'stopped'
 recorder.getSessionId();
 recorder.getEventCount();
 recorder.getEstimatedSize();
 recorder.getSummary();          // { clickCount, inputCount, scrollCount, routeChanges, ... }
 
-// Cleanup
+await recorder.stop();
+const exported = recorder.exportRecording();
+recorder.clearRecording();
 recorder.destroy();
 resetRecorder();
+```
+
+Calling `clearRecording()` while paused releases the in-memory recording and cancels queued sends and retries for that session. Pausing alone preserves retries. This cannot withdraw requests already handed to the app or delete persisted data. A final upload already started by `stop()` continues. Await it before switching credentials.
+
+```ts
+// Discard the in-memory recording. Handle retention of older cached data separately.
+recorder.pause();
+recorder.clearRecording();
 ```
 
 **Web recording and account changes**
@@ -262,16 +290,17 @@ const recorder = getRecorder({
   // Unified upload callback (optional — without it, runs in local-only mode)
   // Handles timed chunks, final upload, and crash recovery — all in one callback
   onUpload: async (chunk) => {
-    // chunk.sessionId, chunk.chunkIndex, chunk.isFinal, chunk.events, ...
-    return { success: true };
+    const { sessionId, events, ...rest } = chunk;
+    const body = JSON.stringify({ ...rest, id: sessionId, content: JSON.stringify(events) });
+    const response = await fetch('/api/recordings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+    });
+    return { success: response.ok, shouldRetry: response.status >= 500 };
   },
-
-  // Field mapping (adapt to your backend schema)
-  fieldMapping: [['sessionId', 'id'], ['events', 'content', JSON.stringify, JSON.parse]],
-  beforeUpload: (chunk) => ({ ...chunk, userId: getCurrentUserId() }),
+  beforeUpload: (chunk) => ({ ...chunk, client: 'web' }),
 
   // Enable condition
-  enabled: () => user.isVIP || Math.random() < 0.1,
+  enabled: user.isVIP || Math.random() < 0.1,
 
   // Crash recovery cache (incremental — each save only writes new events)
   cache: { enabled: true, saveInterval: 5000, maxItems: 10, maxAge: 604800000 },
@@ -387,10 +416,12 @@ v2.0 brings semantic user behavior tracking to mini programs (where rrweb cannot
 
 - **Three monitoring presets** — `lite` (tap + page only), `standard` (+ input, scroll, swipe), `full` (+ touch stream, scroll depth)
 - **Configurable throttle** — per-event-type throttle intervals, overridable via `monitoring.throttle`
-- **Privacy configurable** — `maskInputs: true` masks all input values before they leave the device (see [Privacy Protection](./docs/miniapp-guide.md#privacy-protection))
+- **Privacy configurable** — `maskInputs: true` masks input values and known form value fields (see [Privacy Protection](./docs/miniapp-guide.md#privacy-protection))
 - **Semantic action chain replay** — `buildActionChain()` + `ActionChainPlayer` for human-readable session review
 - **Taro auto-capture** — zero manual tracking code, monkey-patches `dispatchEvent`
 - **Unified recording protocol** — `SigillumRecording` envelope format with auto-detection for both Web and MiniApp data
+
+**Recording boundaries**　After a manual `pause()`, call `resume()` explicitly. Before switching accounts, `await recorder.stop()` with the old credentials, then switch credentials, `start()` and `identify()`. MiniApp `onUpload` sends a full recording. `onChunkUpload` with `chunkedUpload.enabled` sends segments. Setting both sends both formats. The Web recorder removes route and unload listeners on pause and attaches them again on resume. Cleanup errors reach `onError`.
 
 > See the [Mini Program Integration Guide](./docs/miniapp-guide.md) for full documentation.
 
