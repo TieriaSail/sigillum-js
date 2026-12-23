@@ -110,6 +110,18 @@ export class ActionJournal {
     return this.enabled && !this.signal?.aborted;
   }
 
+  /** No recording bytes or identifiers. A storage acknowledgement proves no search visibility. */
+  diagnosticState(): 'forbidden' | 'gap' | 'queued' | 'unindexed' | 'ready' {
+    if (!this.live()) return 'forbidden';
+    try {
+      const saved = this.load();
+      if (!this.live()) return 'forbidden';
+      if (!saved) return 'gap';
+      if (saved.queue.pending.length) return 'queued';
+      return saved.queue.firstIndex ? 'unindexed' : 'ready';
+    } catch { return 'gap'; }
+  }
+
   /** Stop local work without deleting rows, e.g. before handing off to a new sender. */
   dispose(): void {
     this.enabled = false;

@@ -519,3 +519,20 @@ by this entry.
 - `readRecording` accepts rrweb 2 assets in identifiable Web streams. An asset alone cannot identify a stream. Complete v2 Web and action streams start at segment and sequence zero. Each preceding segment accounts for at least one event. Action segments contain 1–200 actions each. A single segment can establish plausible offsets. Use the complete manifest to detect missing segments.
 - During restricted Web capture, revocation or a cleanup failure on pause or stop clears and retires the instance. Renew permission before creating a new one.
 - Action queues and structure archives check scope, identity epoch and recording ID against both the storage key and the stored record. An instance that has observed deletion will ignore restored stale copies. Use a fresh recording ID after storage loss or uncertain ownership. Earlier 3.x development rows without these bindings remain untouched. Verify their ownership separately before handling them. The 2.x cache format is unchanged.
+
+## 3.x phase two · isolated playback and standalone diagnostics
+
+```js
+import { createSafeReplay, exportRecordingDiagnostics } from 'sigillum-js/observation';
+const text = JSON.stringify({ sessionId: 'demo', events: [{ type: 'tap', timestamp: 1, data: {} }] });
+const consent = new AbortController();
+const report = exportRecordingDiagnostics(text, true);
+const player = createSafeReplay(document.body, text, consent.signal);
+player.seek(0);
+player.play();
+consent.abort();
+```
+
+- After consent, pass a legacy recording, rrweb event array, v1/v2 JSON or ordered v2 segments of one recording. Limits are 4194304 UTF-16 units, 256 segments, 20000 events and 20000 snapshot nodes. Invalid files throw. Each player has independent `play/pause/seek/speed/status/destroy` controls. It draws structure and action markers only. Original text, styles, forms and external resources are excluded. Gaps and unsupported mutations invalidate the view until a fresh snapshot. Keep the existing `ReplayRouter` for trusted content.
+- `exportRecordingDiagnostics(text, allowed)` returns aggregate metadata only or `undefined` without permission. `actions-only` indicates no baseline, `gap` marks missing data, `invalid` marks unreadable input. `ActionJournal.diagnosticState()` reports `ready`, `forbidden`, `gap`, `queued` or `unindexed`. Acknowledgement does not establish search visibility. Run `node examples/observation.mjs` after building.
+- Existing 2.x chunk callbacks, cache and framework entries remain unchanged. For a whole-recording endpoint opt in with `new SessionRecorder({ ...wholeUploadV1({ onUpload, fieldMapping, beforeUpload }) })`. Import the adapter from `sigillum-js/observation`. It maps, prepares and sends once per attempt for a single final chunk at index zero. Supply approved fields via `environment(sessionId)` or leave them blank. It rejects fragments and recovery tails. Use `readLegacyChunks` to inspect old caches without modifying them. The WeChat visual experiment stays in the repository under `scripts/wechat`.

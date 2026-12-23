@@ -36,6 +36,16 @@ const fail = (reason: string): RecordingRead => ({ source: null, reason });
 
 /** Decode once. An explicit but unsupported header must never fall back to heuristics. */
 export function readRecording(data: unknown, mapping?: FieldMapping[]): RecordingRead {
+  return decodeRecording(data, mapping, false);
+}
+
+// Only the isolated projector can consume incremental-only v2 segments.
+// This is never a license to hand them to a full player.
+export function readForProjection(data: unknown): RecordingRead {
+  return decodeRecording(data, undefined, true);
+}
+
+function decodeRecording(data: unknown, mapping: FieldMapping[] | undefined, project: boolean): RecordingRead {
   try {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return fail('Invalid recording');
     const h = data as Record<string, unknown>;
@@ -87,7 +97,7 @@ export function readRecording(data: unknown, mapping?: FieldMapping[]): Recordin
     }
     const recording = version !== 2 && mapping?.length
       ? new FieldMapper(mapping).fromServer(payload) : payload;
-    const result = detectStream(recording);
+    const result = detectStream(recording, project && version === 2 && h.engine === 'rrweb');
     if (!result.source) return fail(result.reason);
     if (result.source === 'miniapp') {
       const sessionId = field(recording, 'sessionId');
@@ -116,7 +126,7 @@ function asset(data: object): boolean {
 }
 
 // Keep the 2.x public first-event helper separate from strict routing.
-function detectStream(raw: object): DetectResult {
+function detectStream(raw: object, projection: boolean): DetectResult {
   const events = field(raw, 'events');
   if (!Array.isArray(events) || !events.length) return { source: null, reason: 'Missing events' };
   const actions = typeof field(field(events, '0'), 'type') === 'string';
@@ -124,7 +134,7 @@ function detectStream(raw: object): DetectResult {
   const start = field(raw, 'startTime'), end = field(raw, 'endTime');
   const historical = typeof sessionId === 'string' && !!sessionId &&
     Number.isFinite(start) && Number.isFinite(end) && end >= start && field(raw, 'duration') === end - start;
-  let webMarker = false;
+  let webMarker = false, interaction = false;
   for (let i = 0; i < events.length; i++) {
     const event = field(events, String(i));
     const type = field(event, 'type'), data = field(event, 'data');
@@ -137,10 +147,11 @@ function detectStream(raw: object): DetectResult {
       if (!counter(type) || type > 7 || (type === 7 && !asset(data))) {
         return { source: null, reason: 'Unknown or mixed numeric stream' };
       }
+      if (type === 3 && counter(field(data, 'source')) && field(data, 'source') <= 16) interaction = true;
       if ((type === 4 && (typeof field(data, 'href') === 'string' || historical)) ||
           (type === 2 && Number.isInteger(field(field(data, 'node'), 'id')))) webMarker = true;
     }
   }
   if (actions) return { source: 'miniapp' };
-  return webMarker ? { source: 'web' } : { source: null, reason: 'Ambiguous numeric event stream' };
+  return webMarker || (projection && interaction) ? { source: 'web' } : { source: null, reason: 'Ambiguous numeric event stream' };
 }

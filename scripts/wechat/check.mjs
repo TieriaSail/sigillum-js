@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { selectTemplate } from './select.mjs';
 import { compile } from './compile.mjs';
 
 const archive = resolve(process.argv[2]);
@@ -18,6 +19,13 @@ try {
     assert.deepEqual(readFileSync(join(dir, 'first', file)), readFileSync(join(dir, 'second', file)));
   }
   assert.throws(() => run('first'), /EEXIST/);
+  writeFileSync(template, '<view wx:if="{{active}}"><view wx:if="{{visible}}"></view></view>');
+  const report = run('flags');
+  const map = readFileSync(join(dir,'flags','template-map.json'));
+  assert.throws(() => selectTemplate(map, first, 'index', ['active','visible']));
+  assert.throws(() => selectTemplate(map, report, 'index', ['active']));
+  assert.deepEqual(selectTemplate(map, report, 'index', ['active','visible']).nodes,
+    [{ id:0, flag:'active' }, { id:1, flag:'visible', parentId:0 }]);
   writeFileSync(template, '<view>changed</view>');
   assert.notEqual(run('changed').templateHash, first.templateHash);
   writeFileSync(template, '<include src="{{file}}"/>');

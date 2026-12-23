@@ -495,3 +495,20 @@ export async function capture(storage: SegmentStorage, signal: AbortSignal, reco
 - `readRecording` 支持带 rrweb 2 资源事件的 Web 录像。单独的资源事件不足以判断来源。完整的 v2 Web 和动作流均从第 0 段、序号 0 开始，每个先前段至少有一条事件。动作段每段 1–200 个动作。读取单段只能检查偏移是否合法，缺段对账仍需完整清单。
 - Web 受限模式下，暂停或停止时发生撤权或底层清理异常，实例会清空并终止。请重新获得授权后创建新实例。
 - 动作队列和结构快照在存储键与内容中同时核对作用域、账号代次及录制 ID。发现删除标记的实例不会再次读取恢复的旧副本。数据丢失或归属不明时换用全新的录制 ID。先前 3.x 开发快照中缺少归属字段的记录会留在原处，禁止自动读取、补发和删除。由宿主核实归属后单独处理。2.x 缓存继续使用原格式。
+
+## 3.x 第二期 · 独立诊断与隔离回放
+
+```js
+import { createSafeReplay, exportRecordingDiagnostics } from 'sigillum-js/observation';
+const text = JSON.stringify({ sessionId: 'demo', events: [{ type: 'tap', timestamp: 1, data: {} }] });
+const consent = new AbortController();
+const report = exportRecordingDiagnostics(text, true);
+const player = createSafeReplay(document.body, text, consent.signal);
+player.seek(0);
+player.play();
+consent.abort();
+```
+
+- 在确认读取权限后传入旧版文件、rrweb 数组、v1/v2 JSON 或同一录像的有序 v2 段数组。文件最多 4194304 个 UTF-16 码元、256 段、20000 个事件与 20000 个快照节点。无效输入会抛错。每个实例独立支持 `play/pause/seek/speed/status/destroy`。回放只绘制已投影的结构和动作标记，屏蔽正文、样式、表单与外部资源。缺片、未支持的 DOM 变更会使旧画面失效，直到新的完整快照。原有 `ReplayRouter` 仅用于可信内容。
+- `exportRecordingDiagnostics(text, allowed)` 只返回来源、版本、计数与状态，不含事件内容。未授权返回 `undefined`。`actions-only` 表示仅动作，`gap` 表示缺片，`invalid` 表示无法读取。`ActionJournal.diagnosticState()` 返回 `ready`、`forbidden`、`gap`、`queued` 或 `unindexed`，持久确认不能证明已索引。构建后运行 `node examples/observation.mjs`。
+- 已有 2.x 的 `onUpload(chunk)`、缓存和框架入口保持原样。旧整包服务可显式使用 `new SessionRecorder({ ...wholeUploadV1({ onUpload, fieldMapping, beforeUpload }) })`，从 `sigillum-js/observation` 导入适配器。仅接收从第零段开始的单次最终包，每次尝试按映射、处理、上传顺序执行一次。可通过 `environment(sessionId)` 提供获准的环境字段，默认空值。拒绝分片或恢复尾段，历史缓存用 `readLegacyChunks` 只读检查，保留原始缓存。微信视觉实验位于源码 `scripts/wechat`，不会自动装入 SDK。

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { detectRecordingSource } from 'sigillum-js';
-import { ActionJournal, createMiniAppStorage, readLegacyChunks, readRecording } from 'sigillum-js/observation';
+import { exportRecordingDiagnostics, ActionJournal, createMiniAppStorage, readLegacyChunks, readRecording } from 'sigillum-js/observation';
 
 // A 2.x hint can classify a partial stream. Check the strict result before playback.
 const partial = { events: [{ type: 3, timestamp: 1, data: {} }] };
@@ -39,6 +39,7 @@ const options = {
 const journal = new ActionJournal(options);
 assert.ok(journal.seal(() => [{ type: 'tap', timestamp: 1700000000000, data: { text: 'OMIT_ME' } }]));
 assert.ok(journal.close());
+assert.equal(journal.diagnosticState(), 'queued');
 let pending;
 assert.equal(await journal.flush(async segment => {
   pending = segment;
@@ -47,6 +48,7 @@ assert.equal(await journal.flush(async segment => {
 assert.equal(pending.bytes.includes('OMIT_ME'), false);
 assert.equal(readRecording(JSON.parse(pending.bytes)).schemaVersion, 2);
 journal.dispose();
+assert.equal(journal.diagnosticState(), 'forbidden');
 
 const resumed = new ActionJournal(options);
 try {
@@ -64,3 +66,9 @@ try {
 } finally {
   resumed.dispose();
 }
+
+const file = JSON.stringify({ sessionId:'demo', events:[{ type:'tap', timestamp:10, data:{ value:'SECRET' } }] });
+const report = exportRecordingDiagnostics(file, true);
+assert.equal(JSON.parse(report).source, 'miniapp');
+assert.ok(!report.includes('SECRET'));
+assert.equal(exportRecordingDiagnostics(file, false), undefined);

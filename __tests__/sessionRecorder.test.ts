@@ -30,6 +30,7 @@ import {
 } from '../src/SessionRecorder';
 import { record } from 'rrweb';
 import { unconfirmedDeletes } from '../src/cacheOwnership';
+import { wholeUploadV1 } from '../src/observation/wholeUpload';
 import { observeHistory } from '../src/observeHistory';
 
 describe('SessionRecorder', () => {
@@ -1990,6 +1991,25 @@ describe('SessionRecorder', () => {
       mockEmitFn?.({ type: 3, data: {}, timestamp: Date.now() });
       expect(recorder.getEventCount()).toBe(2);
     });
+  });
+
+  it('sends one mapped 1.x whole recording on stop and keeps 2.x chunks opt-in independent', async () => {
+    const onUpload = vi.fn().mockResolvedValue({ success:true });
+    const beforeUpload = vi.fn(body => ({ ...body, test:true }));
+    const options = wholeUploadV1({ onUpload, beforeUpload,
+      fieldMapping:[['sessionId','sid'],['events','items'],['duration','duration'],['metadata','meta']] });
+    recorder = new SessionRecorder({ ...defaultOptions, ...options });
+    recorder.start();
+    mockEmitFn?.({ type:2, data:{}, timestamp:Date.now() });
+    await recorder.stop();
+    expect(beforeUpload).toHaveBeenCalledOnce();
+    expect(onUpload).toHaveBeenCalledOnce();
+    expect(onUpload.mock.calls[0][0]).toEqual({ sid:expect.any(String), items:[expect.any(Object)],
+      duration:expect.any(Number), test:true, meta:expect.any(Object) });
+    for (const part of [{chunkIndex:1,isFinal:true},{chunkIndex:0,isFinal:false},{chunkIndex:0,isFinal:true,isRecovery:true}]) {
+      expect((await options.onUpload(part as any)).success).toBe(false);
+    }
+    expect(onUpload).toHaveBeenCalledOnce();
   });
 
   describe('上传', () => {

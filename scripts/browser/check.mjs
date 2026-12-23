@@ -22,7 +22,9 @@ await build({
   define: { 'process.env.NODE_ENV': '"production"' },
 });
 const peers = readFileSync(join(output, 'host/peers.js'));
+const observation = execFileSync('tar', ['-xOzf', archive, 'package/dist/observation.js']);
 const modules = new Map([
+  ['/observation.js', observation],
   ['/replay.js', replay], ['/sdk.js', sdk], ['/rrweb.js', rrweb], ['/ui.js', ui], ['/peers.js', peers],
 ]);
 const browser = await playwright[engine].launch({headless: true});
@@ -131,6 +133,24 @@ try {
       if (scenario === 'local-structure') {
         const result = await page.evaluate(async () => {
           const { SessionRecorder } = await import('/sdk.js');
+          const { createSafeReplay } = await import('/observation.js');
+          const parent = document.createElement('div');
+          document.body.append(parent);
+          const a = new AbortController(), b = new AbortController();
+          const file = JSON.stringify({ events:[{ type:2, timestamp:5, data:{ node:{ id:1,type:0,
+            childNodes:[{ id:2,type:2,tagName:'script',attributes:{ src:'/forbidden.js' } }] } } },
+            { type:3, timestamp:20, data:{ source:0 } }] });
+          const first = createSafeReplay(parent, file, a.signal);
+          const second = createSafeReplay(parent, file, b.signal);
+          first.seek(15);
+          if (first.status().visual || !second.status().visual) throw Error('Shared playback state');
+          first.seek(0);
+          first.play();
+          a.abort();
+          if (parent.childElementCount !== 1) throw Error('Retained player');
+          b.abort();
+          if (parent.childElementCount) throw Error('Retained projection');
+          parent.remove();
           const marker = 'PRIVATE-SAMPLE';
           const button = document.querySelector('button');
           button.textContent = marker;
