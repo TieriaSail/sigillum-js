@@ -20,13 +20,19 @@ function replace(target: object, key: string, expected: Function, wrap: (origina
   const slot = own(target, key);
   if (!slot?.writable || slot.value !== expected || typeof expected !== 'function') throw Error('occupied');
   const fn = wrap(slot.value);
-  Object.defineProperty(target, key, { ...slot, value: fn });
-  return () => {
+  const restore = () => {
     try {
       const current = own(target, key);
       if (current?.value === fn) Object.defineProperty(target, key, { ...current, value: expected });
     } catch { /* inert after revocation */ }
   };
+  try { Object.defineProperty(target, key, { ...slot, value: fn }); }
+  catch (error) {
+    // Hosts may accept a write before signalling failure.
+    restore();
+    throw error;
+  }
+  return restore;
 }
 
 /** Isolated harness for known flat templates. Never installed on SDK import. */
@@ -35,13 +41,14 @@ export function installVisualRecorder(host: object, options: Options) {
   const releases: (() => void)[] = [];
   const instances = new Map<object, { close(): void; stream: number }>();
   const actions = new WeakSet<object>();
+  let leased = false;
   let active = true, seq = 0, next = 0;
   function stop() {
     if (!active) return;
     active = false;
     for (const stream of instances.values()) stream.close();
     for (const release of releases.reverse()) release();
-    leases.delete(host);
+    if (leased) leases.delete(host);
   }
   function live() {
     if (!active) return false;
@@ -55,6 +62,7 @@ export function installVisualRecorder(host: object, options: Options) {
   }
   if (!live() || leases.has(host)) return;
   leases.add(host);
+  leased = true;
   function attach(page: unknown) {
     if (!object(page) || !live() || instances.has(page)) return;
     const stream = ++next;
@@ -114,16 +122,21 @@ export function installVisualRecorder(host: object, options: Options) {
       });
       if (ended) return restore();
       emit({ kind:'initial', stream, tree });
+      return gap;
     } catch { gap(); }
   }
   function definition(value: object, component: boolean) {
     const descriptors = Object.getOwnPropertyDescriptors(value);
+    // Adding own lifecycle hooks would shadow inherited business methods.
+    const hooks = component ? ['attached','detached','lifetimes'] : ['onLoad','onUnload'];
+    if (hooks.some(key => !descriptors[key] && key in value)) throw Error('Inherited lifecycle');
     const life = component && descriptors.lifetimes;
     if (life) {
       if (!object(life.value)) throw Error();
       const inner = Object.getOwnPropertyDescriptors(life.value);
       // Mini programs also accept lifecycle functions at the top level.
       for (const key of ['attached','detached']) {
+        if (!inner[key] && key in life.value) throw Error('Inherited lifetime');
         if (!inner[key] && descriptors[key]) inner[key] = descriptors[key];
       }
       bind(inner, true);
@@ -136,13 +149,20 @@ export function installVisualRecorder(host: object, options: Options) {
       const desc = descriptors[key];
       if (desc && typeof desc.value !== 'function') throw Error();
       descriptors[key] = { enumerable:true, writable:true, configurable:true, ...desc, value: function (this: unknown, ...args: unknown[]) {
+        let rollback: (() => void) | void = undefined;
         if (active && object(this)) {
           try {
-            if (key === 'attached' || key === 'onLoad') attach(this);
+            if (key === 'attached' || key === 'onLoad') rollback = attach(this);
             else instances.get(this)?.close();
           } catch { stop(); }
         }
-        return desc ? Reflect.apply(desc.value,this,args) : undefined;
+        if (!desc) return;
+        try { return Reflect.apply(desc.value,this,args); }
+        catch (error) {
+          // The host may never unload an instance whose initialization failed.
+          rollback?.();
+          throw error;
+        }
       } };
     }
   }

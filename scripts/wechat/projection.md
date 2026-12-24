@@ -46,3 +46,9 @@ recorder?.stop()
 每次隔离运行只绑定一个已确认的模板。未能在注册前安装时调用 `late()` 标记缺口。仅接受实例上可写的自有 `setData` 方法和普通数据字段。不可确认归属、动态表达式、嵌套数据路径和授权变更都不得推测画面。仅支持约定的平面布尔补丁，宿主不得传入未审核的动态模板。没有动作回放权限时宿主不得转发动作。停止后宿主负责清除之前导出的副本。
 
 Use one reviewed template per isolated run. The compiler selection verifies the map digest and supports simple nested conditional views only. Install before registration, report late starts, forward only separately approved actions, and stop on withdrawal. Only own writable methods and flat boolean state are supported. No visual runtime enters the published entry points. Run `node scripts/wechat/check.mjs <pinned-archive.tgz>` and `npm test -- __tests__/visualRecorder.test.ts`.
+
+### 生命周期回退 · Lifecycle fallback
+
+若 Page 或 Component 从原型继承生命周期方法，实验保留传入的定义并标记缺口。请使用自有的生命周期方法和可写的自有 setData 进行实验。若 onLoad 或 attached 同步抛错，录制器清理这次挂载的包装，标记缺口，并把同一个异常交还给宿主。
+
+Inherited lifecycle methods keep their original registration and produce a gap. Use own lifecycle methods and a writable own setData in the lab. If onLoad or attached throws synchronously, the recorder retires that installation, reports a gap and rethrows the same exception.
