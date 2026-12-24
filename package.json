@@ -85,6 +85,7 @@
   ],
   "homepage": "https://github.com/TieriaSail/sigillum-js#readme",
   "scripts": {
+    "example:viewer": "npm run build && node examples/offline/build.mjs",
     "example:observation": "npm run build && node examples/observation.mjs",
     "build": "tsup",
     "dev": "tsup --watch",

@@ -6,3 +6,5 @@ export * from './legacy';
 export * from './archive';
 export * from './playback';
 export * from './wholeUpload';
+export { createRecordingIndex, type RecordingAccess, type RecordingInterval } from './intervals';
+export * from './locate';

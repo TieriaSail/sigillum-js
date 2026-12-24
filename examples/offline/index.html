@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>反馈定位 · 离线查看器</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eff3f5;color:#162d3b;font:15px/1.6 system-ui,sans-serif}
+main{max-width:940px;margin:auto;padding:42px 5vw}header{display:flex;justify-content:space-between;align-items:center;gap:12px;border-bottom:1px solid #bfccd4;padding-bottom:18px}
+header b{letter-spacing:.05em}small{color:#205e60}h1{font-size:32px;margin:26px 0 0}p{margin:6px 0 22px;color:#466273}
+fieldset,article{background:white;padding:22px;border-radius:14px;border:1px solid #d1dce3;margin:0 0 16px;min-width:0}
+section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:16px;margin-bottom:16px}
+input,button{font:inherit;border-radius:7px;border:1px solid #b3c5cf;padding:9px;color:inherit;background:white;max-width:100%}
+input:not([type=checkbox]){width:100%;display:block;margin-top:5px}label{min-width:0}button{padding:10px 20px;cursor:pointer;margin-right:8px}button[type=submit]{background:#11635f;border-color:#11635f;color:white;font-weight:bold}
+footer{margin-top:16px}article{border-left:5px solid #11635f}strong{font-size:20px}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:8px 24px}dd{margin:0;overflow-wrap:anywhere;font:15px/1.6 ui-monospace,monospace}dt{color:#486575}
+</style></head>
+<body><main><header><b>Aemeath × Sigillum</b><small>仅在本机读取 · 无网络请求</small></header>
+<h1>从反馈定位访问</h1><p>选择已获授权的索引文件，按反馈编号核对请求发起页与完成页。此页不加载录像正文。</p>
+<form autocomplete="off"><fieldset>
+<section><label>反馈索引<input type="file" id="feedback" accept=".json" required></label>
+<label>录像区间索引（可选）<input type="file" id="recordings" accept=".json"></label></section>
+<section><label>反馈编号<input id="ticket" placeholder="R1" required maxlength="128"></label>
+<label>项目范围<input id="scope" placeholder="demo" required maxlength="128"></label>
+<label>身份代次<input id="epoch" placeholder="1" type="number" required min="0"></label>
+<label>策略版本<input id="policy" placeholder="p1" required maxlength="128"></label></section>
+<label><input id="grant" type="checkbox" required> 我已获准查看所选文件，确认上述范围来自可信记录。</label>
+<footer><button type="submit">定位反馈</button><button type="reset">清空</button></footer></fieldset></form>
+<article aria-live="polite" hidden><strong></strong><dl></dl></article>
+<small>索引只说明时间和访问归属。即使两条事件相邻，也不能据此判断是哪个请求改写了页面。</small>
+</main><script src="./viewer.global.js"></script></body></html>

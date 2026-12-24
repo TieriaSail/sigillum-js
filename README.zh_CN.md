@@ -512,3 +512,24 @@ consent.abort();
 - 在确认读取权限后传入旧版文件、rrweb 数组、v1/v2 JSON 或同一录像的有序 v2 段数组。文件最多 4194304 个 UTF-16 码元、256 段、20000 个事件与 20000 个快照节点。无效输入会抛错。每个实例独立支持 `play/pause/seek/speed/status/destroy`。回放只绘制已投影的结构和动作标记，屏蔽正文、样式、表单与外部资源。缺片、未支持的 DOM 变更会使旧画面失效，直到新的完整快照。原有 `ReplayRouter` 仅用于可信内容。
 - `exportRecordingDiagnostics(text, allowed)` 只返回来源、版本、计数与状态，不含事件内容。未授权返回 `undefined`。`actions-only` 表示仅动作，`gap` 表示缺片，`invalid` 表示无法读取。`ActionJournal.diagnosticState()` 返回 `ready`、`forbidden`、`gap`、`queued` 或 `unindexed`，持久确认不能证明已索引。构建后运行 `node examples/observation.mjs`。
 - 已有 2.x 的 `onUpload(chunk)`、缓存和框架入口保持原样。旧整包服务可显式使用 `new SessionRecorder({ ...wholeUploadV1({ onUpload, fieldMapping, beforeUpload }) })`，从 `sigillum-js/observation` 导入适配器。仅接收从第零段开始的单次最终包，每次尝试按映射、处理、上传顺序执行一次。可通过 `environment(sessionId)` 提供获准的环境字段，默认空值。拒绝分片或恢复尾段，历史缓存用 `readLegacyChunks` 只读检查，保留原始缓存。微信视觉实验位于源码 `scripts/wechat`，不会自动装入 SDK。
+
+## 3.x 第三期 · 离线联查
+
+```js
+import { createRecordingIndex, locateFeedback } from 'sigillum-js/observation';
+const index = createRecordingIndex({ allowed: () => consent.link, allowExport: () => consent.exportIndex });
+const detach = index.connect(() => session.snapshot()); // 也可在另一端调用 feedback.attach(index)，二选一
+const span = index.begin('take-a', 0); // 第二个参数是实际播放器偏移毫秒
+// 在下一次换页或暂停之前关闭，丢片用 span?.gap()
+span?.end(7000);
+const file = index.exportJSON();
+const result = locateFeedback('R1', feedbackFile, file, access);
+detach();
+index.dispose();
+```
+
+`access` 从可信宿主取得 `scope`、`identityEpoch`、`policyVersion`、`feedbackAllowed()` 与 `recordingAllowed(id)`。不能从待导入索引推导授权。索引只保存标识与时间，不含录像。撤权、换人时立即销毁并清理副本。每个索引最多 128 段。替换连接会清除旧索引，导出须在解绑前完成。
+
+只对 `unique` 或 `explicit` 返回 `seekMs`、`hitMs` 和不含终点的 `endMs`。区间按同运行实例、会话、发起访问和时钟代次匹配。默认回看五秒，最早到区间起点。重叠、时钟误差或未闭合区间均不自动跳转。宿主需要独立验证录像来源、权限和完整快照，限制播放范围。文件本身不具备真实性证明。
+
+源码目录执行 `npm run example:viewer`，打开 `examples/offline/dist/index.html`。双库模板见 `examples/offline/pair.mjs`，微信视觉实验仍仅限 `scripts/wechat`。

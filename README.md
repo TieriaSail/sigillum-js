@@ -536,3 +536,24 @@ consent.abort();
 - After consent, pass a legacy recording, rrweb event array, v1/v2 JSON or ordered v2 segments of one recording. Limits are 4194304 UTF-16 units, 256 segments, 20000 events and 20000 snapshot nodes. Invalid files throw. Each player has independent `play/pause/seek/speed/status/destroy` controls. It draws structure and action markers only. Original text, styles, forms and external resources are excluded. Gaps and unsupported mutations invalidate the view until a fresh snapshot. Keep the existing `ReplayRouter` for trusted content.
 - `exportRecordingDiagnostics(text, allowed)` returns aggregate metadata only or `undefined` without permission. `actions-only` indicates no baseline, `gap` marks missing data, `invalid` marks unreadable input. `ActionJournal.diagnosticState()` reports `ready`, `forbidden`, `gap`, `queued` or `unindexed`. Acknowledgement does not establish search visibility. Run `node examples/observation.mjs` after building.
 - Existing 2.x chunk callbacks, cache and framework entries remain unchanged. For a whole-recording endpoint opt in with `new SessionRecorder({ ...wholeUploadV1({ onUpload, fieldMapping, beforeUpload }) })`. Import the adapter from `sigillum-js/observation`. It maps, prepares and sends once per attempt for a single final chunk at index zero. Supply approved fields via `environment(sessionId)` or leave them blank. It rejects fragments and recovery tails. Use `readLegacyChunks` to inspect old caches without modifying them. The WeChat visual experiment stays in the repository under `scripts/wechat`.
+
+## 3.x phase three · offline correlation
+
+```js
+import { createRecordingIndex, locateFeedback } from 'sigillum-js/observation';
+const index = createRecordingIndex({ allowed: () => consent.link, allowExport: () => consent.exportIndex });
+const detach = index.connect(() => session.snapshot()); // or feedback.attach(index) on the other side
+const span = index.begin('take-a', 0); // actual playback offset in milliseconds
+// End before navigation or pause. Use span?.gap() for loss.
+span?.end(7000);
+const file = index.exportJSON();
+const result = locateFeedback('R1', feedbackFile, file, access);
+detach();
+index.dispose();
+```
+
+Supply trusted `scope`, `identityEpoch`, `policyVersion`, `feedbackAllowed()` and `recordingAllowed(id)` via `access` independently of imported data. Up to 128 intervals store identifiers and timestamps only. Dispose and clear previous copies on withdrawal or identity change. Export before detaching. Replacing a connection clears its ranges.
+
+Only `unique` or `explicit` matches provide `seekMs`, `hitMs` and exclusive `endMs`. Matching requires the same runtime, session, origin view and clock epoch. Five seconds of pre-roll are clamped to the interval. Overlaps, uncertain clocks and open intervals prevent automatic jumps. Files do not prove authenticity. Validate the authorized recording, bound playback and rebuild only from a trusted snapshot.
+
+Run `npm run example:viewer` in the checkout and open `examples/offline/dist/index.html`. See `examples/offline/pair.mjs` for a consumer example. The WeChat visual lab remains isolated under `scripts/wechat`.

@@ -1,0 +1,91 @@
+import { counter, identifier, readRecordingLink, type RecordingLink } from './link';
+import { continuous, sameSession, type RecordingInterval } from './intervals';
+
+export interface LookupAccess {
+  scope: string;
+  identityEpoch: number;
+  policyVersion: string;
+  /** Evaluate current host permission, independently of the imported files. */
+  feedbackAllowed(): boolean;
+  recordingAllowed(id: string): boolean;
+}
+type Candidate = { recordingId: string; startMs: number; endMs: number };
+export type FeedbackLookup =
+  | { state: 'forbidden' | 'invalid' | 'missing' | 'no-feedback' }
+  | { state: 'feedback-only' | 'gap'; link: RecordingLink }
+  | { state: 'ambiguous' | 'approximate'; link: RecordingLink; candidates: Candidate[] }
+  | { state: 'explicit' | 'unique'; link: RecordingLink; recordingId: string;
+      seekMs: number; hitMs: number; endMs: number };
+
+function parse(text: string, kind: string) {
+  if (typeof text !== 'string' || text.length > 524288) throw Error();
+  const data = JSON.parse(text);
+  if (data?.version !== 1 || data.kind !== kind) throw Error();
+  return data;
+}
+
+function readInterval(raw: RecordingInterval): RecordingInterval {
+  const { recordingId, startMs, endMs } = raw;
+  const start = readRecordingLink(raw.start), end = readRecordingLink(raw.end);
+  if (!identifier(recordingId) || !counter(startMs) || !counter(endMs) || endMs <= startMs ||
+      !start || !end || !continuous(start, end)) throw Error();
+  return { recordingId, start, end, startMs, endMs };
+}
+
+/** A local index lookup, never an authorization decision or an instruction to load a URL. */
+export function locateFeedback(id: string, feedback: string | undefined, recordings: string | undefined,
+  access: LookupAccess): FeedbackLookup {
+  const denied = { state: 'forbidden' } as const;
+  try {
+    if (!identifier(id)) return { state: 'invalid' };
+    if (access.feedbackAllowed() !== true) return denied;
+    if (feedback === undefined) return { state: 'no-feedback' };
+    const { points } = parse(feedback, 'feedback');
+    if (!Array.isArray(points) || points.length > 128) return { state: 'invalid' };
+    const ids = new Set<string>();
+    let link: RecordingLink | undefined;
+    let target: string | undefined;
+    for (const point of points) {
+      const origin = readRecordingLink(point.link);
+      if (!identifier(point.id) || ids.has(point.id) || !origin?.viewId ||
+          (point.recordingId !== undefined && !identifier(point.recordingId))) return { state: 'invalid' };
+      ids.add(point.id);
+      if (point.id === id) { link = origin; target = point.recordingId; }
+    }
+    if (!link) return { state: 'missing' };
+    const origin = link;
+    const sameOwner = () => origin.scope === access.scope && origin.identityEpoch === access.identityEpoch &&
+      origin.policyVersion === access.policyVersion;
+    if (!sameOwner()) return denied;
+    if (recordings === undefined) return { state: 'feedback-only', link };
+    const { intervals, gaps } = parse(recordings, 'recordings');
+    if (!counter(gaps) || !Array.isArray(intervals) || intervals.length > 128) return { state: 'invalid' };
+    const matches: RecordingInterval[] = [];
+    for (const row of intervals) {
+      const range = readInterval(row);
+      const { start, end, recordingId } = range;
+      if (!sameSession(start, link) || link.viewId !== start.viewId ||
+          link.clockEpoch !== start.clockEpoch || (target && target !== recordingId) ||
+          link.elapsedMs < start.elapsedMs || link.elapsedMs >= end.elapsedMs) continue;
+      if (access.recordingAllowed(recordingId) !== true || !sameOwner()) return denied;
+      matches.push(range);
+    }
+    if (access.feedbackAllowed() !== true || !sameOwner()) return denied;
+    if (!matches.length) return { state: 'gap', link };
+    const candidates = matches.map(({ recordingId, startMs, endMs }) => ({ recordingId, startMs, endMs }));
+    if (matches.length > 1) return { state: 'ambiguous', candidates, link };
+    const { recordingId, start, end, startMs, endMs } = matches[0];
+    // An open or lost range may overlap this otherwise unique candidate.
+    const anchors = [link, start, end];
+    const origins = anchors.map(p => p.occurredAtMs - p.elapsedMs);
+    // Use the session clock's two-second drift bound across all three observations.
+    if (gaps > 0 || Math.max(...origins) - Math.min(...origins) > 2000 ||
+        anchors.some(p => p.clockQuality !== 'monotonic' || !p.sampleRate || p.sampleRate !== origin.sampleRate) ||
+        end.elapsedMs - start.elapsedMs !== endMs - startMs) {
+      return { state: 'approximate', candidates, link };
+    }
+    const hitMs = startMs + (link.elapsedMs - start.elapsedMs);
+    return { state: target ? 'explicit' : 'unique', link, recordingId,
+      seekMs: Math.max(startMs, hitMs - 5000), hitMs, endMs };
+  } catch { return { state: 'invalid' }; }
+}

@@ -22,9 +22,13 @@ await build({
   define: { 'process.env.NODE_ENV': '"production"' },
 });
 const peers = readFileSync(join(output, 'host/peers.js'));
+// Source-only WeChat lab. Keep this separate from the immutable SDK under test.
+await build({ config:false,entry:['scripts/wechat/player.ts'],outDir:join(output,'visual-lab'),
+  silent:true, platform:'browser',format:['esm'],splitting:false });
+const lab = readFileSync(join(output,'visual-lab/player.js'));
 const observation = execFileSync('tar', ['-xOzf', archive, 'package/dist/observation.js']);
 const modules = new Map([
-  ['/observation.js', observation],
+  ['/observation.js', observation], ['/visual-lab.js', lab],
   ['/replay.js', replay], ['/sdk.js', sdk], ['/rrweb.js', rrweb], ['/ui.js', ui], ['/peers.js', peers],
 ]);
 const browser = await playwright[engine].launch({headless: true});
@@ -151,6 +155,26 @@ try {
           b.abort();
           if (parent.childElementCount) throw Error('Retained projection');
           parent.remove();
+          const { createVisualPlayer } = await import('/visual-lab.js');
+          const fixture = JSON.stringify({ version:1, templateHash:'demo', recordingId:'r', frames:[
+            { atMs:0,seq:0,kind:'initial',stream:1,tree:[{ id:1,visible:true,src:'/forbidden.png' }] },
+            { atMs:5,seq:1,kind:'gap',stream:1 },
+          ] });
+          const plan = { templateHash:'demo',nodes:[{id:1}] };
+          const labConsent = new AbortController();
+          const box = document.createElement('div');
+          document.body.append(box);
+          const left = createVisualPlayer(box,fixture,'r',plan,labConsent.signal);
+          const right = createVisualPlayer(box,fixture,'r',plan,labConsent.signal);
+          left.seek(5);
+          const [l,r] = box.querySelectorAll('iframe');
+          if (l.contentDocument === r.contentDocument || l.getAttribute('sandbox') !== 'allow-same-origin' ||
+              !l.contentDocument.querySelector('main').hidden || r.contentDocument.querySelector('main').hidden ||
+              r.contentDocument.querySelector('img,script,form,a,link,[src]')) throw Error('Unsafe visual lab output');
+          right.play();
+          labConsent.abort();
+          if (box.childElementCount) throw Error('Visual lab retained an iframe');
+          box.remove();
           const marker = 'PRIVATE-SAMPLE';
           const button = document.querySelector('button');
           button.textContent = marker;

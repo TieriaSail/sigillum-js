@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { detectRecordingSource } from 'sigillum-js';
-import { exportRecordingDiagnostics, ActionJournal, createMiniAppStorage, readLegacyChunks, readRecording } from 'sigillum-js/observation';
+import { createRecordingIndex, locateFeedback, exportRecordingDiagnostics, ActionJournal, createMiniAppStorage, readLegacyChunks, readRecording } from 'sigillum-js/observation';
 
 // A 2.x hint can classify a partial stream. Check the strict result before playback.
 const partial = { events: [{ type: 3, timestamp: 1, data: {} }] };
@@ -72,3 +72,21 @@ const report = exportRecordingDiagnostics(file, true);
 assert.equal(JSON.parse(report).source, 'miniapp');
 assert.ok(!report.includes('SECRET'));
 assert.equal(exportRecordingDiagnostics(file, false), undefined);
+
+const ranges = createRecordingIndex({ allowed:() => true, allowExport:() => true });
+let elapsedMs = 0;
+const snapshot = () => ({ version:1, scope:'demo', identityEpoch:1, sessionId:'s1', runtimeId:'rt',
+  policyVersion:'p1',viewId:'v1',occurredAtMs:10000 + elapsedMs, elapsedMs,
+  clockEpoch:0,clockQuality:'monotonic',sampleRate:1 });
+const detach = ranges.connect(snapshot);
+const span = ranges.begin('rec1',0);
+elapsedMs = 100;
+const points = JSON.stringify({ version:1,kind:'feedback',points:[{ id:'R1',link:snapshot() }] });
+elapsedMs = 200;
+assert.ok(span.end(200));
+const result = locateFeedback('R1', points, ranges.exportJSON(), { scope:'demo',identityEpoch:1,policyVersion:'p1',
+  feedbackAllowed:() => true, recordingAllowed:id => id === 'rec1' });
+assert.equal(result.state,'unique');
+assert.equal(result.hitMs,100);
+detach();
+assert.equal(ranges.exportJSON(),undefined);
