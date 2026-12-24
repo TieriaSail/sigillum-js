@@ -103,3 +103,31 @@ it('never uses a permission decision from a different identity epoch', () => {
 it('does not jump to an offset when both anchors disagree with the feedback wall clock', () => {
   expect(find(feedback(point(7200, { occurredAtMs:900000 }))).state).toBe('approximate');
 });
+
+it('withholds the entire result if a later permission check revoked an earlier match', () => {
+  const ranges = file([row, { ...row, recordingId: 'second' }]);
+  const seen: string[] = [];
+  let firstAllowed = true;
+  const rights = { ...access, recordingAllowed(id: string) {
+    seen.push(id);
+    if (id === 'second') firstAllowed = false;
+    return id !== 'rec' || firstAllowed;
+  } };
+  const result = locateFeedback('ticket', feedback(), ranges, rights);
+  expect(seen.slice(0, 2)).toEqual(['rec', 'second']);
+  expect(result).toEqual({ state: 'forbidden' });
+});
+
+it.each(['unique', 'explicit', 'approximate'])('rechecks %s permission after the feedback callback', kind => {
+  let allowed = true;
+  let recordingChecked = false;
+  const rights = { ...access,
+    feedbackAllowed() { if (recordingChecked) allowed = false; return true; },
+    recordingAllowed() { recordingChecked = true; return allowed; },
+  };
+  const points = feedback(point(7200), kind === 'explicit' ? 'rec' : undefined);
+  const ranges = file([row], kind === 'approximate' ? 1 : 0);
+  const result = locateFeedback('ticket', points, ranges, rights);
+  expect(recordingChecked).toBe(true);
+  expect(result).toEqual({ state: 'forbidden' });
+});

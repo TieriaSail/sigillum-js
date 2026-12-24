@@ -72,6 +72,13 @@ export function locateFeedback(id: string, feedback: string | undefined, recordi
     }
     if (access.feedbackAllowed() !== true || !sameOwner()) return denied;
     if (!matches.length) return { state: 'gap', link };
+    // A later host callback can revoke an earlier recording. Check the
+    // matched set again before returning any IDs, ranges or seek offsets.
+    // Reject the whole lookup: dropping a row could make an overlap look unique.
+    for (let i = matches.length - 1; i >= 0; i--) {
+      if (access.recordingAllowed(matches[i].recordingId) !== true || !sameOwner()) return denied;
+    }
+    if (access.feedbackAllowed() !== true || !sameOwner()) return denied;
     const candidates = matches.map(({ recordingId, startMs, endMs }) => ({ recordingId, startMs, endMs }));
     if (matches.length > 1) return { state: 'ambiguous', candidates, link };
     const { recordingId, start, end, startMs, endMs } = matches[0];

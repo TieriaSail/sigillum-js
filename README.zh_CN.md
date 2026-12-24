@@ -530,6 +530,8 @@ index.dispose();
 
 `access` 从可信宿主取得 `scope`、`identityEpoch`、`policyVersion`、`feedbackAllowed()` 与 `recordingAllowed(id)`。不能从待导入索引推导授权。索引只保存标识与时间，不含录像。撤权、换人时立即销毁并清理副本。每个索引最多 128 段。替换连接会清除旧索引，导出须在解绑前完成。
 
+授权回调应同步且无副作用。一次查询可能多次调用回调。复核中任一匹配录像失去授权，整个查询返回 forbidden，不展示重叠候选或跳转时间。实际播放前仍需重新授权检查。
+
 只对 `unique` 或 `explicit` 返回 `seekMs`、`hitMs` 和不含终点的 `endMs`。区间按同运行实例、会话、发起访问和时钟代次匹配。默认回看五秒，最早到区间起点。重叠、时钟误差或未闭合区间均不自动跳转。宿主需要独立验证录像来源、权限和完整快照，限制播放范围。文件本身不具备真实性证明。
 
 源码目录执行 `npm run example:viewer`，打开 `examples/offline/dist/index.html`。双库模板见 `examples/offline/pair.mjs`，微信视觉实验仍仅限 `scripts/wechat`。

@@ -554,6 +554,8 @@ index.dispose();
 
 Supply trusted `scope`, `identityEpoch`, `policyVersion`, `feedbackAllowed()` and `recordingAllowed(id)` via `access` independently of imported data. Up to 128 intervals store identifiers and timestamps only. Dispose and clear previous copies on withdrawal or identity change. Export before detaching. Replacing a connection clears its ranges.
 
+Use synchronous, side-effect-free permission checks. A lookup can call them more than once. If any match loses permission during validation, the entire result is forbidden, including overlapping candidates. Check authorization again before opening a recording.
+
 Only `unique` or `explicit` matches provide `seekMs`, `hitMs` and exclusive `endMs`. Matching requires the same runtime, session, origin view and clock epoch. Five seconds of pre-roll are clamped to the interval. Overlaps, uncertain clocks and open intervals prevent automatic jumps. Files do not prove authenticity. Validate the authorized recording, bound playback and rebuild only from a trusted snapshot.
 
 Run `npm run example:viewer` in the checkout and open `examples/offline/dist/index.html`. See `examples/offline/pair.mjs` for a consumer example. The WeChat visual lab remains isolated under `scripts/wechat`.
