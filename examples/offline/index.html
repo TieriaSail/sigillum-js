@@ -4,27 +4,48 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
 <title>反馈定位 · 离线查看器</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#eff3f5;color:#162d3b;font:15px/1.6 system-ui,sans-serif}
-main{max-width:940px;margin:auto;padding:42px 5vw}header{display:flex;justify-content:space-between;align-items:center;gap:12px;border-bottom:1px solid #bfccd4;padding-bottom:18px}
-header b{letter-spacing:.05em}small{color:#205e60}h1{font-size:32px;margin:26px 0 0}p{margin:6px 0 22px;color:#466273}
-fieldset,article{background:white;padding:22px;border-radius:14px;border:1px solid #d1dce3;margin:0 0 16px;min-width:0}
-section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:16px;margin-bottom:16px}
-input,button{font:inherit;border-radius:7px;border:1px solid #b3c5cf;padding:9px;color:inherit;background:white;max-width:100%}
-input:not([type=checkbox]){width:100%;display:block;margin-top:5px}label{min-width:0}button{padding:10px 20px;cursor:pointer;margin-right:8px}button[type=submit]{background:#11635f;border-color:#11635f;color:white;font-weight:bold}
-footer{margin-top:16px}article{border-left:5px solid #11635f}strong{font-size:20px}
-dl{display:grid;grid-template-columns:max-content 1fr;gap:8px 24px}dd{margin:0;overflow-wrap:anywhere;font:15px/1.6 ui-monospace,monospace}dt{color:#486575}
+*{box-sizing:border-box}body{margin:0;background:#f3f6f6;color:#162e3f;font:15px/1.6 system-ui,sans-serif}
+main{max-width:860px;margin:auto;padding:28px clamp(16px,5vw,44px) 50px}header,footer,.scale{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+header{border-bottom:1px solid #ccd8db;padding-bottom:16px}header b{letter-spacing:.05em}
+small,#source{color:#146360}header small:before{content:'';display:inline-block;width:8px;height:8px;border-radius:50%;background:#138172;margin-right:6px}
+h1{font-size:clamp(26px,5vw,34px);margin:24px 0 2px;line-height:1.35}h2{margin:0 0 6px;font-size:18px}p{margin:4px 0 16px;color:#4d6775}
+form,article{background:white;padding:clamp(16px,4vw,26px);border-radius:14px;border:1px solid #cad9db;margin:18px 0 0;min-width:0}
+#samples{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:14px 0}
+input,button{font:inherit;border-radius:8px;border:1px solid #aabfc9;padding:9px;color:inherit;background:white;max-width:100%}
+input:not([type=checkbox]){width:100%;display:block;margin-top:5px}
+input[type=file]{padding:7px;font-size:14px}input::file-selector-button{border:0;background:#e8f1f2;border-radius:5px;color:#1e4253;padding:6px 10px;margin-right:8px}
+input[type=checkbox]{accent-color:#106761;width:16px;height:16px;vertical-align:middle;margin:0 7px 2px 0}
+label,button{min-width:0}button{cursor:pointer;padding:10px 14px;font-weight:600}button:hover{border-color:#11635f;background:#effaf8}
+button[type=submit],button[aria-pressed=true]{background:#106761;border-color:#106761;color:white}
+:focus-visible{outline:3px solid #247ba0;outline-offset:3px}
+footer{justify-content:start;margin-top:18px}article{border-top:4px solid #106761;scroll-margin:18px}
+strong{display:block;font-size:20px}#source{font-size:13px;font-weight:650}#note{font-size:14px;margin-bottom:0}#note:empty{display:none}
+dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 24px;margin:14px 0 0}
+dd{margin:0;overflow-wrap:anywhere;font:15px/1.6 ui-monospace,monospace}dt{color:#496474}
+.track{position:relative;margin:24px 0 10px;background:#e1e9eb;height:8px;border-radius:4px}
+.track span{position:absolute;top:0;height:100%;background:#38afa0;border-radius:4px}
+.track span:after{content:'';position:absolute;right:-4px;top:-5px;width:5px;height:18px;background:#104f50;border-radius:4px}
+.scale{font-size:12px;color:#345b69}
+@media(max-width:600px){#samples{grid-template-columns:1fr 1fr}section{grid-template-columns:minmax(0,1fr);gap:10px}dl{gap:5px 12px}header{font-size:14px}.scale{font-size:11px}}
 </style></head>
-<body><main><header><b>Aemeath × Sigillum</b><small>仅在本机读取 · 无网络请求</small></header>
-<h1>从反馈定位访问</h1><p>选择已获授权的索引文件，按反馈编号核对请求发起页与完成页。此页不加载录像正文。</p>
-<form autocomplete="off"><fieldset>
+<body><main><header><b>Aemeath × Sigillum</b><small>离线查看器 · 仅在本机读取</small></header>
+<h1>从反馈定位访问</h1><p>先用合成示例核对请求发起页、完成页和录像时间。示例不会读取所选文件。</p>
+<div id="samples" role="group" aria-label="合成示例">
+<button type="button" aria-pressed="false" data-case="late">跨页返回</button>
+<button type="button" aria-pressed="false" data-case="explicit">指定录像</button>
+<button type="button" aria-pressed="false" data-case="overlap">区间重叠</button>
+<button type="button" aria-pressed="false" data-case="gap">录像缺口</button>
+</div>
+<article aria-live="polite" aria-atomic="true" tabindex="-1" hidden><div id="source"></div><strong></strong><div id="chart" aria-hidden="true"></div><dl></dl><p id="note"></p></article>
+<form autocomplete="off"><h2>查询本地索引</h2>
+<small>每份 JSON 最多 512 KiB。可单独查询反馈，不加载录像正文。</small>
 <section><label>反馈索引<input type="file" id="feedback" accept=".json" required></label>
 <label>录像区间索引（可选）<input type="file" id="recordings" accept=".json"></label></section>
 <section><label>反馈编号<input id="ticket" placeholder="R1" required maxlength="128"></label>
 <label>项目范围<input id="scope" placeholder="demo" required maxlength="128"></label>
 <label>身份代次<input id="epoch" placeholder="1" type="number" required min="0"></label>
 <label>策略版本<input id="policy" placeholder="p1" required maxlength="128"></label></section>
-<label><input id="grant" type="checkbox" required> 我已获准查看所选文件，确认上述范围来自可信记录。</label>
-<footer><button type="submit">定位反馈</button><button type="reset">清空</button></footer></fieldset></form>
-<article aria-live="polite" hidden><strong></strong><dl></dl></article>
-<small>索引只说明时间和访问归属。即使两条事件相邻，也不能据此判断是哪个请求改写了页面。</small>
+<label><input id="grant" type="checkbox" required>我已获准查看所选文件，确认上述范围来自可信记录。</label>
+<footer><button type="submit">定位反馈</button><button type="reset">清空</button></footer></form>
 </main><script src="./viewer.global.js"></script></body></html>

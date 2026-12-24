@@ -9,6 +9,8 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { JSDOM } from 'jsdom';
 import { attachIfAvailable } from '../examples/offline/rollout.mjs';
+import { buildViewer } from '../examples/offline/build.mjs';
+import { checkViewer } from './check-viewer.mjs';
 
 // Exercise host configuration and cleanup without requiring a logging dependency.
 {
@@ -46,6 +48,8 @@ try {
   mkdirSync(pkg, { recursive: true });
   execFileSync('tar', ['-xzf', '-', '--strip-components=1', '-C', pkg], { input: bytes });
   symlinkSync(resolve('node_modules', 'rrweb'), join(modules, 'rrweb'), 'dir');
+  await buildViewer(join(cwd, 'viewer'), join(pkg, 'dist/observation.js'));
+  await checkViewer(join(cwd, 'viewer'));
   copyFileSync('examples/observation.mjs', join(cwd, 'example.mjs'));
   execFileSync(process.execPath, ['example.mjs'], { cwd, stdio: 'inherit' });
 
