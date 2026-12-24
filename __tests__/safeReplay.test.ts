@@ -60,3 +60,108 @@ it('keeps valid isolated rrweb interaction segments without a baseline in action
   expect(JSON.parse(exportRecordingDiagnostics(JSON.stringify(chunk),true)!))
     .toMatchObject({ state:'actions-only', gaps:1 });
 });
+
+it('retires a player even when removing its abort listener throws', () => {
+  const box = document.createElement('div');
+  const consent = new AbortController();
+  const player = createSafeReplay(box,recording,consent.signal)!;
+  vi.spyOn(consent.signal,'removeEventListener').mockImplementation(() => { throw Error('unavailable'); });
+  try {
+    expect(() => player.destroy()).not.toThrow();
+    player.destroy();
+    expect(box.childElementCount).toBe(0);
+    expect(player.status()).toMatchObject({ disposed:true, visual:false });
+  } finally { vi.restoreAllMocks(); }
+});
+
+it('leaves no active view when the host loses its frame scheduler', () => {
+  const box = document.createElement('div');
+  const consent = new AbortController();
+  const longFile = JSON.stringify({ events:[event,{ ...event, timestamp:5000 }] });
+  const player = createSafeReplay(box,longFile,consent.signal)!;
+  let late: FrameRequestCallback | undefined;
+  vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => { late = fn; return 1; });
+  vi.stubGlobal('cancelAnimationFrame', () => { throw Error('no scheduler'); });
+  try {
+    player.play();
+    expect(late).toBeTypeOf('function');
+    expect(() => player.destroy()).not.toThrow();
+    late!(100);
+    expect(box.childElementCount).toBe(0);
+    expect(player.status()).toMatchObject({ disposed:true, visual:false });
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('rolls back listener registration if the host throws after adding it', () => {
+  const box = document.createElement('div');
+  const signal = new AbortController().signal;
+  const add = signal.addEventListener.bind(signal);
+  const remove = vi.spyOn(signal,'removeEventListener');
+  vi.spyOn(signal,'addEventListener').mockImplementation((type,handler,options) => {
+    add(type,handler,options);
+    throw Error('subscription failed');
+  });
+  try {
+    expect(createSafeReplay(box,recording,signal)).toBeUndefined();
+    expect(remove).toHaveBeenCalledOnce();
+    expect(box.childElementCount).toBe(0);
+  } finally { vi.restoreAllMocks(); }
+});
+
+it.each(['abort','throw'])('rolls back interrupted mounting without clearing another player: %s', fault => {
+  const box = document.createElement('div');
+  const survivor = createSafeReplay(box,recording,new AbortController().signal)!;
+  const consent = new AbortController();
+  const error = Error('mount failed');
+  const append = box.append.bind(box);
+  const off = vi.spyOn(consent.signal,'removeEventListener');
+  vi.spyOn(box,'append').mockImplementation((...nodes) => {
+    if (fault === 'abort') consent.abort();
+    append(...nodes);
+    if (fault === 'throw') throw error;
+  });
+  try {
+    const mount = () => createSafeReplay(box,recording,consent.signal);
+    if (fault === 'throw') expect(mount).toThrow(error);
+    else expect(mount()).toBeUndefined();
+    expect(off).toHaveBeenCalledOnce();
+    expect(box.childElementCount).toBe(1);
+    expect(survivor.status().visual).toBe(true);
+  } finally { vi.restoreAllMocks(); survivor.destroy(); }
+});
+
+it('stops a redraw if a host revokes permission during a DOM update', () => {
+  const box = document.createElement('div');
+  const consent = new AbortController();
+  const player = createSafeReplay(box,recording,consent.signal)!;
+  player.seek(5);
+  const append = Element.prototype.append;
+  const hook = vi.spyOn(Element.prototype, 'append').mockImplementationOnce(function (this: Element, ...nodes) {
+    append.apply(this,nodes);
+    consent.abort();
+  });
+  try {
+    expect(() => player.seek(15)).not.toThrow();
+    expect(hook).toHaveBeenCalled();
+    expect(player.status()).toMatchObject({ disposed:true, visual:false });
+    expect(box.childElementCount).toBe(0);
+  } finally { vi.restoreAllMocks(); player.destroy(); }
+});
+
+it('preserves a host mount error even when the inserted node cannot remove itself', () => {
+  const box = document.createElement('div');
+  const cause = Error('mount interrupted');
+  const append = box.append.bind(box);
+  vi.spyOn(box,'append').mockImplementation((...nodes) => {
+    append(...nodes);
+    vi.spyOn(box.lastElementChild!,'remove').mockImplementation(() => { throw Error('remove failed'); });
+    throw cause;
+  });
+  try {
+    let thrown: unknown;
+    try { createSafeReplay(box,recording,new AbortController().signal); }
+    catch (error) { thrown = error; }
+    expect(thrown).toBe(cause);
+    expect(box.childElementCount).toBe(0);
+  } finally { vi.restoreAllMocks(); }
+});

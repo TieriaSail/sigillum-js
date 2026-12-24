@@ -99,3 +99,15 @@ it('leaves no iframe if installing or removing the revocation listener fails', (
     expect(box.childElementCount).toBe(0);
   } finally { box.remove(); vi.restoreAllMocks(); }
 });
+
+it('removes the partial iframe when a host throws after inserting it', () => {
+  const box = document.createElement('div');
+  document.body.append(box);
+  const cause = Error('interrupted insertion');
+  const append = box.append.bind(box);
+  vi.spyOn(box,'append').mockImplementation((...nodes) => { append(...nodes); throw cause; });
+  try {
+    expect(() => createVisualPlayer(box,data(),'rec',plan,new AbortController().signal)).toThrow(cause);
+    expect(box.childElementCount).toBe(0);
+  } finally { vi.restoreAllMocks(); box.remove(); }
+});

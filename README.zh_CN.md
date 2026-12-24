@@ -504,10 +504,12 @@ const text = JSON.stringify({ sessionId: 'demo', events: [{ type: 'tap', timesta
 const consent = new AbortController();
 const report = exportRecordingDiagnostics(text, true);
 const player = createSafeReplay(document.body, text, consent.signal);
-player.seek(0);
-player.play();
+player?.seek(0);
+player?.play();
 consent.abort();
 ```
+
+无法监听撤权时，挂载返回 undefined。丢弃句柄前请撤销信号或调用 destroy()。挂载失败只清理本次创建的视图。
 
 - 在确认读取权限后传入旧版文件、rrweb 数组、v1/v2 JSON 或同一录像的有序 v2 段数组。文件最多 4194304 个 UTF-16 码元、256 段、20000 个事件与 20000 个快照节点。无效输入会抛错。每个实例独立支持 `play/pause/seek/speed/status/destroy`。回放只绘制已投影的结构和动作标记，屏蔽正文、样式、表单与外部资源。缺片、未支持的 DOM 变更会使旧画面失效，直到新的完整快照。原有 `ReplayRouter` 仅用于可信内容。
 - `exportRecordingDiagnostics(text, allowed)` 只返回来源、版本、计数与状态，不含事件内容。未授权返回 `undefined`。`actions-only` 表示仅动作，`gap` 表示缺片，`invalid` 表示无法读取。`ActionJournal.diagnosticState()` 返回 `ready`、`forbidden`、`gap`、`queued` 或 `unindexed`，持久确认不能证明已索引。构建后运行 `node examples/observation.mjs`。

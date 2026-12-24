@@ -89,6 +89,7 @@ export function createSafeReplay(container: HTMLElement, text: string, signal: A
   let active: Tree | undefined;
   const start = points[0].timestamp;
   function draw(node: Tree, parent: HTMLElement) {
+    if (disposed) return;
     if (node.type === 3) { parent.append('•••'); return; }
     if (!node.childNodes) return;
     // No source tags, attributes, URLs, scripts, CSS or form values enter the document.
@@ -115,26 +116,45 @@ export function createSafeReplay(container: HTMLElement, text: string, signal: A
       stage.replaceChildren();
       if (active) draw(active,stage);
     }
+    // DOM hooks can synchronously revoke consent and clear the timeline.
+    if (disposed) return;
     const current = points[shown];
     status.textContent = [Math.round(time) + ' ms', current.label, current.gap ? 'gap' : '',
       !active && summary.source === 'web' ? 'actions-only' : ''].filter(Boolean).join(' · ');
   }
   const player = new TimelinePlayer({ events: points.map(({ timestamp }) => ({ type:'custom', timestamp, data:{} })),
     onProgress: render });
+  function unmount() {
+    try { root.remove(); }
+    catch {
+      try { root.parentNode?.removeChild(root); } catch { /* disconnected host */ }
+    }
+  }
   function destroy() {
     if (disposed) return;
     disposed = true;
-    signal.removeEventListener('abort', destroy);
-    player.destroy();
-    stage.replaceChildren();
-    root.remove();
     active = undefined;
     points.length = 0;
+    // A host hook failing during teardown must not leave the projection visible.
+    try { signal.removeEventListener('abort', destroy); } catch { /* already inert */ }
+    try { player.destroy(); } catch { /* the scheduler may have gone away */ }
+    try { stage.replaceChildren(); status.textContent = ''; } catch { /* detach the whole view below */ }
+    unmount();
   }
-  signal.addEventListener('abort',destroy,{ once:true });
-  if (signal.aborted) { destroy(); return; }
-  render(0);
-  container.append(root);
+  try {
+    signal.addEventListener('abort', destroy, { once: true });
+    if (disposed || signal.aborted !== false) { destroy(); return; }
+  } catch { destroy(); return; }
+  try {
+    render(0);
+    if (!disposed) container.append(root);
+    // A wrapping append may revoke consent before it inserts the node.
+    if (disposed) { unmount(); return; }
+  } catch (error) {
+    if (disposed) unmount();
+    else destroy();
+    throw error;
+  }
   return {
     play() { if (!disposed) player.play(); },
     pause() { if (!disposed) player.pause(); },

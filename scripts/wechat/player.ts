@@ -83,9 +83,25 @@ export function createVisualPlayer(container: HTMLElement, file: string, recordi
   frame.setAttribute('sandbox','allow-same-origin');
   frame.title = 'WeChat · offline structure';
   frame.referrerPolicy = 'no-referrer';
-  container.append(frame);
+  try {
+    container.append(frame);
+    return mountFrame(frame, steps, nodes, signal);
+  } catch (error) {
+    removeFrame(frame);
+    throw error;
+  }
+}
+
+function removeFrame(frame: HTMLIFrameElement) {
+  try { frame.remove(); }
+  catch {
+    try { frame.parentNode?.removeChild(frame); } catch { /* disconnected host */ }
+  }
+}
+
+function mountFrame(frame: HTMLIFrameElement, steps: Step[], nodes: TemplateNode[], signal: AbortSignal) {
   const doc = frame.contentDocument;
-  if (!doc?.body) { frame.remove(); throw Error('Isolated document unavailable'); }
+  if (!doc?.body) throw Error('Isolated document unavailable');
   const policy = doc.createElement('meta');
   policy.httpEquiv = 'Content-Security-Policy';
   policy.content = "default-src 'none'; base-uri 'none'; form-action 'none'";
@@ -132,15 +148,15 @@ export function createVisualPlayer(container: HTMLElement, file: string, recordi
     steps.length = 0;
     selected = undefined;
     position = 0;
-    stage.replaceChildren();
-    output.textContent = '';
-    frame.remove();
+    try { stage.replaceChildren(); output.textContent = ''; } catch { /* discard the document below */ }
+    removeFrame(frame);
   }
   try {
     signal.addEventListener('abort',destroy,{ once:true });
     if (disposed || signal.aborted !== false) { destroy(); return; }
   } catch { destroy(); return; }
-  show(0);
+  try { show(0); }
+  catch (error) { destroy(); throw error; }
   return {
     play() { if (!disposed) player.play(); },
     pause() { if (!disposed) { player.pause(); show(player.getCurrentTime()); } },

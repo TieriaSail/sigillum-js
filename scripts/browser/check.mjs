@@ -172,6 +172,18 @@ try {
           if (parent.childElementCount !== 1) throw Error('Retained player');
           b.abort();
           if (parent.childElementCount) throw Error('Retained projection');
+          const interrupted = new AbortController();
+          const partial = createSafeReplay(parent, file, interrupted.signal);
+          let attempted = false;
+          interrupted.signal.removeEventListener = () => { attempted = true; throw Error('host cleanup failed'); };
+          interrupted.abort();
+          if (!attempted || parent.childElementCount || !partial.status().disposed || partial.status().visual)
+            throw Error('Retained interrupted projection');
+          const revoked = new AbortController();
+          const append = parent.append.bind(parent);
+          parent.append = (...nodes) => { revoked.abort(); append(...nodes); };
+          if (createSafeReplay(parent, file, revoked.signal) !== undefined || parent.childElementCount)
+            throw Error('Retained revoked mount');
           parent.remove();
           const { createVisualPlayer } = await import('/visual-lab.js');
           const fixture = JSON.stringify({ version:1, templateHash:'demo', recordingId:'r', frames:[
@@ -192,6 +204,13 @@ try {
           right.play();
           labConsent.abort();
           if (box.childElementCount) throw Error('Visual lab retained an iframe');
+          const failure = Error('visual mount interrupted');
+          const insert = box.append.bind(box);
+          box.append = (...nodes) => { insert(...nodes); throw failure; };
+          let caught;
+          try { createVisualPlayer(box,fixture,'r',plan,new AbortController().signal); }
+          catch (error) { caught = error; }
+          if (caught !== failure || box.childElementCount) throw Error('Incomplete visual mount rollback');
           box.remove();
           const marker = 'PRIVATE-SAMPLE';
           const button = document.querySelector('button');

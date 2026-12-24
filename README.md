@@ -528,10 +528,12 @@ const text = JSON.stringify({ sessionId: 'demo', events: [{ type: 'tap', timesta
 const consent = new AbortController();
 const report = exportRecordingDiagnostics(text, true);
 const player = createSafeReplay(document.body, text, consent.signal);
-player.seek(0);
-player.play();
+player?.seek(0);
+player?.play();
 consent.abort();
 ```
+
+If consent cannot be monitored, mounting returns undefined. Abort the signal or call destroy() before discarding the handle. A failed mount removes only its own projection.
 
 - After consent, pass a legacy recording, rrweb event array, v1/v2 JSON or ordered v2 segments of one recording. Limits are 4194304 UTF-16 units, 256 segments, 20000 events and 20000 snapshot nodes. Invalid files throw. Each player has independent `play/pause/seek/speed/status/destroy` controls. It draws structure and action markers only. Original text, styles, forms and external resources are excluded. Gaps and unsupported mutations invalidate the view until a fresh snapshot. Keep the existing `ReplayRouter` for trusted content.
 - `exportRecordingDiagnostics(text, allowed)` returns aggregate metadata only or `undefined` without permission. `actions-only` indicates no baseline, `gap` marks missing data, `invalid` marks unreadable input. `ActionJournal.diagnosticState()` reports `ready`, `forbidden`, `gap`, `queued` or `unindexed`. Acknowledgement does not establish search visibility. Run `node examples/observation.mjs` after building.
