@@ -40,14 +40,20 @@ export function createRecordingIndex(access: RecordingAccess) {
     if (closed || busy || !read) return;
     const token = generation;
     busy = true;
-    function permitted() {
+    function linked() {
       if (generation !== token) return false;
       if (access.allowed() !== true) {
         if (generation === token) reset();
         return false;
       }
-      if (generation !== token || (exporting && access.allowExport() !== true)) return false;
       return generation === token;
+    }
+    function permitted() {
+      if (!linked()) return false;
+      if (!exporting) return true;
+      const approved = access.allowExport() === true;
+      // A callback can revoke the link or replace this lease, even when it denies export.
+      return linked() && approved;
     }
     try {
       if (!permitted()) return;

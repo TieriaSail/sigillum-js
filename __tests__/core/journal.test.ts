@@ -277,3 +277,81 @@ it('leaves unbound local development rows untouched when ownership cannot be ver
   expect(journal.erase()).toBe(false);
   expect(state()).toBe(previous);
 });
+
+const timed = (...timestamps: number[]) => () => timestamps.map(timestamp => ({ type:'tap', timestamp }));
+
+it.each([false,true])('does not append a reversed timeline after restart (drained %s)', async drained => {
+  const { make, state } = setup();
+  const first = make();
+  expect(first.seal(timed(10,20))).toBe(true);
+  if (drained) expect(await first.flush(async s => ack(s))).toBe(true);
+  first.dispose();
+  const next = make();
+  const before = state();
+  expect(next.seal(timed(19,21))).toBe(false);
+  expect(state()).toBe(before);
+  expect(next.seal(timed(20,21))).toBe(true);
+  const tail = JSON.parse(JSON.parse(state()!).pending.at(-1).bytes);
+  expect(tail).toMatchObject({ index:1, firstSeq:2, lastSeq:3 });
+  expect(await next.flush(async s => ack(s))).toBe(true);
+});
+
+it('derives the clock of a previous queue format before draining its last segment', async () => {
+  const { make, state, replace } = setup();
+  expect(make().seal(timed(11,31))).toBe(true);
+  const old = JSON.parse(state()!);
+  delete old.lastTimestamp;
+  replace(JSON.stringify(old));
+  expect(await make().flush(async s => ack(s))).toBe(true);
+  expect(make().seal(timed(30))).toBe(false);
+  expect(make().seal(timed(31))).toBe(true);
+});
+
+it('blocks a restored segment chain with reversed event time before sending any part', async () => {
+  const { make, state, replace, options } = setup();
+  const writer = make();
+  expect(writer.seal(timed(12,20))).toBe(true);
+  expect(writer.seal(timed(30))).toBe(true);
+  const saved = JSON.parse(state()!);
+  const segment = saved.pending[1];
+  const body = JSON.parse(segment.bytes);
+  body.recording.startTime = body.recording.endTime = body.exportedAt = body.recording.events[0].timestamp = 19;
+  segment.bytes = JSON.stringify(body);
+  segment.sha256 = options.sha256(segment.bytes);
+  delete saved.lastTimestamp;
+  replace(JSON.stringify(saved));
+  const post = vi.fn(async s => ack(s));
+  const reader = make();
+  expect(reader.diagnosticState()).toBe('gap');
+  expect(await reader.flush(post)).toBe(false);
+  expect(post).not.toHaveBeenCalled();
+  expect(state()).toBe(JSON.stringify(saved));
+});
+
+it('rejects an inconsistent stored tail without removing queued data', async () => {
+  const { make, state, replace } = setup();
+  expect(make().seal(timed(12,20))).toBe(true);
+  const stored = JSON.parse(state()!);
+  for (const lastTimestamp of [19, 21, -1, null, '20', Number.MAX_SAFE_INTEGER + 1]) {
+    replace(JSON.stringify({ ...stored, lastTimestamp }));
+    const post = vi.fn(async s => ack(s));
+    expect(await make().flush(post)).toBe(false);
+    expect(post).not.toHaveBeenCalled();
+  }
+  replace(JSON.stringify(stored));
+  expect(await make().flush(async s => ack(s))).toBe(true);
+});
+
+it('keeps the next index of a drained older queue with no recoverable tail clock', async () => {
+  const { make, state, replace } = setup();
+  const writer = make();
+  expect(writer.seal(timed(10))).toBe(true);
+  expect(await writer.flush(async s => ack(s))).toBe(true);
+  const old = JSON.parse(state()!);
+  delete old.lastTimestamp;
+  replace(JSON.stringify(old));
+  const next = make();
+  expect(next.seal(timed(11))).toBe(true);
+  expect(JSON.parse(state()!)).toMatchObject({ lastTimestamp:11, firstIndex:1, firstSeq:1, nextIndex:2 });
+  expect(make().seal(timed(10))).toBe(false);
+});

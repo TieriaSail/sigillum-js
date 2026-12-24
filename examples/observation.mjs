@@ -38,6 +38,9 @@ const options = {
 };
 const journal = new ActionJournal(options);
 assert.ok(journal.seal(() => [{ type: 'tap', timestamp: 1700000000000, data: { text: 'OMIT_ME' } }]));
+// The next segment may start at the previous timestamp but never earlier.
+// 时间倒退的段不会占用段号，切换时钟后需使用新的录像编号。
+assert.equal(journal.seal(() => [{ type: 'tap', timestamp: 1699999999999 }]), false);
 assert.ok(journal.close());
 assert.equal(journal.diagnosticState(), 'queued');
 let pending;
@@ -74,9 +77,9 @@ assert.ok(!report.includes('SECRET'));
 assert.equal(exportRecordingDiagnostics(file, false), undefined);
 
 const ranges = createRecordingIndex({ allowed:() => true, allowExport:() => true });
-let elapsedMs = 0;
+let elapsedMs = 0, viewId = 'v1';
 const snapshot = () => ({ version:1, scope:'demo', identityEpoch:1, sessionId:'s1', runtimeId:'rt',
-  policyVersion:'p1',viewId:'v1',occurredAtMs:10000 + elapsedMs, elapsedMs,
+  policyVersion:'p1',viewId,occurredAtMs:10000 + elapsedMs, elapsedMs,
   clockEpoch:0,clockQuality:'monotonic',sampleRate:1 });
 const detach = ranges.connect(snapshot);
 const span = ranges.begin('rec1',0);
@@ -84,9 +87,19 @@ elapsedMs = 100;
 const points = JSON.stringify({ version:1,kind:'feedback',points:[{ id:'R1',link:snapshot() }] });
 elapsedMs = 200;
 assert.ok(span.end(200));
-const result = locateFeedback('R1', points, ranges.exportJSON(), { scope:'demo',identityEpoch:1,policyVersion:'p1',
+const locate = () => locateFeedback('R1', points, ranges.exportJSON(), { scope:'demo',identityEpoch:1,policyVersion:'p1',
   feedbackAllowed:() => true, recordingAllowed:id => id === 'rec1' });
+const result = locate();
 assert.equal(result.state,'unique');
 assert.equal(result.hitMs,100);
+// An accidental offset reset on another visit makes a precise jump unreliable.
+// 同一录像跨访问时需沿用播放器偏移。误从零开始时只显示候选。
+viewId = 'v2';
+const another = ranges.begin('rec1',0);
+elapsedMs = 400;
+assert.ok(another.end(200));
+const uncertain = locate();
+assert.equal(uncertain.state,'approximate');
+assert.ok(!('seekMs' in uncertain));
 detach();
 assert.equal(ranges.exportJSON(),undefined);

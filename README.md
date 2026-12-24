@@ -508,6 +508,8 @@ Timed-out I/O may still complete remotely. Retries reuse the same bytes.
 `close()` seals admission, `dispose()` releases local ownership, `erase()`
 writes a permanent local tombstone. Never reuse a recording ID.
 
+Keep action timestamps nondecreasing across segments. Equal times are valid. A reversed segment makes `seal()` return `false` without consuming an index or sequence number. Start a new recording ID if the clock restarts. The queue retains the latest event time after delivery. Older pending segments supply their own tail time. An older empty queue has no time to recover, so the next segment establishes the reference. A restored queue with inconsistent times reports `gap` and stops before sending.
+
 If a synchronous write revokes consent, the action journal and structure archive
 stop immediately and attempt deletion when that write returns or throws. An
 `erase()` call inside the write returns `false` until deletion can be confirmed.
@@ -563,6 +565,8 @@ index.dispose();
 Supply trusted `scope`, `identityEpoch`, `policyVersion`, `feedbackAllowed()` and `recordingAllowed(id)` via `access` independently of imported data. Up to 128 intervals store identifiers and timestamps only. Dispose and clear previous copies on withdrawal or identity change. Export before detaching. Replacing a connection clears its ranges.
 
 Use synchronous, side-effect-free permission checks. A lookup can call them more than once. If any match loses permission during validation, the entire result is forbidden, including overlapping candidates. Check authorization again before opening a recording.
+
+When a recording spans visits, continue its playback offsets. Adjacent half-open ranges are valid. If the same recording reuses offsets across visits, even an explicit ID yields only an `approximate` candidate. A paused export keeps local ranges. Withdrawing link access clears them, requiring a new connection.
 
 Only `unique` or `explicit` matches provide `seekMs`, `hitMs` and exclusive `endMs`. Matching requires the same runtime, session, origin view and clock epoch. Five seconds of pre-roll are clamped to the interval. Overlaps, uncertain clocks and open intervals prevent automatic jumps. Files do not prove authenticity. Validate the authorized recording, bound playback and rebuild only from a trusted snapshot.
 

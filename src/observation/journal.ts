@@ -34,6 +34,8 @@ type Queue = {
   firstSeq: number;
   nextIndex: number;
   nextSeq: number;
+  // Older queues did not keep a clock after their last acknowledgement.
+  lastTimestamp?: number;
   closed: boolean;
   pending: Segment[];
 };
@@ -76,7 +78,7 @@ export class ActionJournal {
   private cancel?: () => void;
   private readonly timeout: number;
   private readonly signal?: AbortSignal;
-  private cursor?: Pick<Queue, 'firstIndex' | 'firstSeq' | 'nextIndex' | 'nextSeq' | 'closed'>;
+  private cursor?: Pick<Queue, 'firstIndex' | 'firstSeq' | 'nextIndex' | 'nextSeq' | 'lastTimestamp' | 'closed'>;
   private readonly abort = () => { this.erase(); };
 
   constructor(options: ActionJournalOptions) {
@@ -142,8 +144,8 @@ export class ActionJournal {
   }
 
   private remember(queue: Queue): void {
-    const { firstIndex, firstSeq, nextIndex, nextSeq, closed } = queue;
-    this.cursor = { firstIndex, firstSeq, nextIndex, nextSeq, closed };
+    const { firstIndex, firstSeq, nextIndex, nextSeq, lastTimestamp, closed } = queue;
+    this.cursor = { firstIndex, firstSeq, nextIndex, nextSeq, lastTimestamp, closed };
   }
 
   /** Validate restored bytes before use. A missing or corrupt prefix blocks all later sends. */
@@ -167,7 +169,9 @@ export class ActionJournal {
     if (previous && ((previous.closed && !queue.closed) ||
         !advances(queue.firstIndex - previous.firstIndex, queue.firstSeq - previous.firstSeq) ||
         !advances(queue.nextIndex - previous.nextIndex, queue.nextSeq - previous.nextSeq))) return;
+    if (queue.lastTimestamp !== undefined && (!counter(queue.lastTimestamp) || queue.nextSeq === 0)) return;
     let nextSeq = queue.firstSeq;
+    let tail: number | undefined;
     for (let i = 0; i < queue.pending.length; i++) {
       const item = queue.pending[i];
       if (item.index !== i + queue.firstIndex || typeof item.bytes !== 'string' ||
@@ -176,9 +180,19 @@ export class ActionJournal {
       const events = project(data.recording?.events, () => this.live());
       if (!events || readRecording(data).source !== 'miniapp' ||
           this.encode(events, item.index, nextSeq, data.sdkVersion) !== item.bytes) return;
+      if (tail !== undefined && events[0].timestamp < tail) return;
+      tail = events[events.length - 1].timestamp;
       nextSeq += events.length;
     }
     if (!this.live() || !counter(nextSeq) || nextSeq !== queue.nextSeq) return;
+    if (tail !== undefined) {
+      if (queue.lastTimestamp !== undefined && queue.lastTimestamp !== tail) return;
+      // Recover the tail from verified old segments before the next save drains them.
+      queue.lastTimestamp = tail;
+    }
+    if (previous?.lastTimestamp !== undefined && (queue.lastTimestamp === undefined ||
+        queue.lastTimestamp < previous.lastTimestamp ||
+        (queue.nextSeq === previous.nextSeq && queue.lastTimestamp !== previous.lastTimestamp))) return;
     if (raw !== null) this.remember(queue);
     return { raw, queue, nextSeq };
   }
@@ -199,6 +213,7 @@ export class ActionJournal {
       if (!this.live()) return false;
       const events = project(list, () => this.live());
       if (!events || !counter(state.nextSeq + events.length)) return false;
+      if (state.queue.lastTimestamp !== undefined && events[0].timestamp < state.queue.lastTimestamp) return false;
       const index = state.queue.firstIndex + state.queue.pending.length;
       const bytes = this.encode(events, index, state.nextSeq);
       const sha256 = this.config.sha256(bytes);
@@ -206,6 +221,7 @@ export class ActionJournal {
       if (!counter(state.queue.nextIndex + 1)) return false;
       state.queue.nextIndex++;
       state.queue.nextSeq += events.length;
+      state.queue.lastTimestamp = events[events.length - 1].timestamp;
       state.queue.pending.push({ index, bytes, sha256 });
       return this.save(state);
     } catch { return false; }

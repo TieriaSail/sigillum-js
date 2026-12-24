@@ -38,6 +38,7 @@ export function start(logging, replay, document) {
   expect(link.feedback.mark('R2', fast.completion(), 'take-b'), 'early return');
   time = 8000;
   expect(link.feedback.mark('R1', slow.completion()) && second.end(1000), 'late return');
+  expect(!link.feedback.mark('R1', slow.completion()) && !second.end(1000), 'repeat completion');
   const feedback = link.feedback.exportJSON(), recordings = link.recordings.exportJSON();
   const lookup = id => replay.locateFeedback(id, feedback, recordings, { ...boundary,
     feedbackAllowed:feedbackGrant.allowed, recordingAllowed:recordingGrant.allowed });
@@ -45,6 +46,12 @@ export function start(logging, replay, document) {
   expect(a.state === 'unique' && a.recordingId === 'take-a' && a.seekMs === 1200 && a.hitMs === 6200 &&
     a.link.viewId !== b.link.viewId && a.link.observedViewId === b.link.viewId, 'origin and completion');
   expect(b.state === 'explicit' && b.hitMs === 500 && b.recordingId === 'take-b', 'explicit recording');
+  // Reusing part of the same playback clock on the second visit invalidates a precise seek.
+  const conflict = JSON.parse(recordings);
+  Object.assign(conflict.intervals[1], { recordingId:'take-a', startMs:6000, endMs:7000 });
+  const uncertain = replay.locateFeedback('R1',feedback,JSON.stringify(conflict),{ ...boundary,
+    feedbackAllowed:feedbackGrant.allowed, recordingAllowed:recordingGrant.allowed });
+  expect(uncertain.state === 'approximate' && !('seekMs' in uncertain), 'overlapping playback clocks');
   return {
     feedback, recordings,
     detach() {

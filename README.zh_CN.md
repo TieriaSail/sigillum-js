@@ -487,6 +487,8 @@ export async function capture(storage: SegmentStorage, signal: AbortSignal, reco
 
 动作段通过 ActionJournal 显式传 scope、identityEpoch、policyVersion、sessionId、唯一 recordingId、可选 link 和 signal、storage、sha256 以及 actions、persist、send 三项许可。sha256 对 UTF-8 原串计算小写十六进制摘要。`seal(() => events)` 仅投影允许的动作类型与时间。`flush(send)` 按作用域、代次、录制 ID、段号、摘要匹配 v1 持久回执。默认单次超时 30 秒，远端仍可能收到，重试复用原字节。`close()` 停止接收，`dispose()` 释放本地实例，`erase()` 写入删除标记。删除后不得重用录制 ID。
 
+同一录像跨段的动作时间允许相等，不能倒退。时间倒退时 `seal()` 返回 `false`，不占用段号或事件序号。计时器重启后请使用新的录像 ID。新队列保留最后一次动作时间，收到回执后仍可校验。旧队列有待发送段时从末段恢复时间，已清空的旧队列缺少历史时刻，以下一次写入为准。恢复时发现时间冲突将报告 `gap` 并停止发送。
+
 同步写入中发生撤权时，动作队列与结构归档立即停用，在本次写入结束或抛错后尝试写入删除标记。写入内部调用 `erase()` 返回 `false`，此时还不能确认删除。写入结束后再次调用 `erase()` 核实结果，存储不可用时待恢复后重试。单独调用 `dispose()` 会保留已写数据以便交接。
 
 存储端口需支持持久化条件替换。`createMiniAppStorage(api)` 仅适用于同一运行环境的同步单写入方。多写入方须由宿主串行化。丢失存储后分配新 ID。此入口不启用微信视觉录制和播放。
@@ -535,6 +537,8 @@ index.dispose();
 `access` 从可信宿主取得 `scope`、`identityEpoch`、`policyVersion`、`feedbackAllowed()` 与 `recordingAllowed(id)`。不能从待导入索引推导授权。索引只保存标识与时间，不含录像。撤权、换人时立即销毁并清理副本。每个索引最多 128 段。替换连接会清除旧索引，导出须在解绑前完成。
 
 授权回调应同步且无副作用。一次查询可能多次调用回调。复核中任一匹配录像失去授权，整个查询返回 forbidden，不展示重叠候选或跳转时间。实际播放前仍需重新授权检查。
+
+同一录像跨访问时要沿用播放器偏移，前一段的终点可以作为下一段的起点。若不同访问重复占用同一段播放时间，即使显式指定录像 ID 也只给出 `approximate` 候选。仅暂停导出会保留区间，撤回关联权限则清空区间，恢复后需重新连接。
 
 只对 `unique` 或 `explicit` 返回 `seekMs`、`hitMs` 和不含终点的 `endMs`。区间按同运行实例、会话、发起访问和时钟代次匹配。默认回看五秒，最早到区间起点。重叠、时钟误差或未闭合区间均不自动跳转。宿主需要独立验证录像来源、权限和完整快照，限制播放范围。文件本身不具备真实性证明。
 

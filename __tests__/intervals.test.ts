@@ -131,3 +131,72 @@ it.each(['unique', 'explicit', 'approximate'])('rechecks %s permission after the
   expect(recordingChecked).toBe(true);
   expect(result).toEqual({ state: 'forbidden' });
 });
+
+it.each([true,false])('drops previous ranges if the final export check interrupts the link (export %s)', permit => {
+  let active = true, calls = 0, elapsed = 0;
+  const index = createRecordingIndex({ allowed:() => active, allowExport() {
+    if (++calls === 2) { active = false; return permit; }
+    return true;
+  } });
+  index.connect(() => point(elapsed++));
+  expect(index.begin('r',0)!.end(1)).toBe(true);
+  expect(index.exportJSON()).toBeUndefined();
+  active = true;
+  expect(index.exportJSON()).toBeUndefined();
+  index.connect(() => point(elapsed++));
+  expect(JSON.parse(index.exportJSON()!).intervals).toEqual([]);
+});
+
+it('does not call the connected provider after the export callback withdraws link access', () => {
+  let active = true;
+  const read = vi.fn(() => point(100));
+  const index = createRecordingIndex({ allowed:() => active, allowExport() { active = false; return true; } });
+  index.connect(read);
+  expect(index.exportJSON()).toBeUndefined();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it('stops checking later candidate IDs as soon as the feedback is withdrawn', () => {
+  const seen: string[] = [];
+  const result = locateFeedback('ticket', feedback(), file([row,{ ...row, recordingId:'later' }]), {
+    ...access, feedbackAllowed:() => !seen.length, recordingAllowed(id) { seen.push(id); return true; },
+  });
+  expect(result).toEqual({ state:'forbidden' });
+  expect(seen).toEqual(['rec']);
+});
+
+it.each([undefined,'rec'])('withholds a seek when two visits reuse offsets in the same recording (%s)', target => {
+  const next = { ...row, start:point(9000,{ viewId:'next' }), end:point(17000,{ viewId:'next' }) };
+  const f = feedback(point(7200),target);
+  for (const rows of [[row,next],[next,row]]) {
+    const result = find(f,file(rows));
+    expect(result.state).toBe('approximate');
+    expect(result).not.toHaveProperty('seekMs');
+  }
+  expect(find(f,file([row,{ ...next,startMs:8200,endMs:16200 }]))).toMatchObject({hitMs:6400});
+  expect(find(f,file([row,{ ...next,recordingId:'other' }]))).toMatchObject({hitMs:6400});
+});
+
+it('does not carry an old export decision across a replacement connection', () => {
+  let time = 0, swap = true;
+  const index = createRecordingIndex({ allowed:yes, allowExport() {
+    if (swap) {
+      swap = false;
+      index.connect(() => point(time++,{ sessionId:'new' }));
+      return false;
+    }
+    return true;
+  } });
+  index.connect(() => point(time++));
+  expect(index.begin('before',0)!.end(1)).toBe(true);
+  expect(index.exportJSON()).toBeUndefined();
+  expect(index.begin('after',0)!.end(1)).toBe(true);
+  const file = JSON.parse(index.exportJSON()!);
+  expect(file.intervals).toHaveLength(1);
+  expect(file.intervals[0].recordingId).toBe('after');
+});
+
+it('does not confuse recordings from different scopes sharing the same short ID', () => {
+  const foreign = { ...row,start:point(1000,{ scope:'other' }),end:point(9000,{ scope:'other' }) };
+  expect(find(feedback(),file([row,foreign]))).toMatchObject({state:'unique',hitMs:6400});
+});
