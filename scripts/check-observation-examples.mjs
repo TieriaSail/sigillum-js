@@ -8,6 +8,33 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { JSDOM } from 'jsdom';
+import { attachIfAvailable } from '../examples/offline/rollout.mjs';
+
+// Exercise host configuration and cleanup without requiring a logging dependency.
+{
+  const released = [];
+  let allowed = true;
+  const grant = { allowed: () => true };
+  const options = {
+    enabled: true, feedbackGrant: grant, recordingGrant: { allowed: () => allowed },
+    session: { snapshot() { allowed = false; } },
+    logging: { createFeedbackIndex: session => ({
+      attach() { session.snapshot(); return () => released.push('detach'); },
+      dispose() { released.push('feedback'); },
+    }) },
+    replay: { createRecordingIndex: () => ({ dispose() { released.push('recordings'); } }) },
+  };
+  const result = attachIfAvailable(options);
+  assert.equal(result.state, 'standalone');
+  assert.equal(result.reason, 'forbidden');
+  result.dispose();
+  assert.deepEqual(released, ['detach', 'recordings', 'feedback']);
+  const unavailable = { ...options, get session() { throw Error('unavailable'); } };
+  assert.equal(attachIfAvailable(unavailable).reason, 'failed');
+  unavailable.enabled = false;
+  assert.equal(attachIfAvailable(unavailable).reason, 'disabled');
+  console.log('Rollout example: revocation during setup, cleanup and optional host fields passed');
+}
 
 const manifest = JSON.parse(readFileSync('.release-candidate/manifest.json', 'utf8'));
 const bytes = readFileSync('.release-candidate/package.tgz');

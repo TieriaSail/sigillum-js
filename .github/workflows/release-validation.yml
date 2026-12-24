@@ -77,6 +77,13 @@ jobs:
           path: .release-candidate
       - run: node scripts/candidate.mjs verify
       - run: npm ci && npm ci --prefix scripts/browser --ignore-scripts
+      - name: Check both pinned 2.x archives against this candidate
+        env:
+          CANDIDATE_SHA256: ${{ needs.candidate.outputs.sha256 }}
+        run: |
+          curl --fail --silent --show-error --max-time 60 --retry 2 -o "$RUNNER_TEMP/old-0.tgz" https://registry.npmjs.org/sigillum-js/-/sigillum-js-2.1.0-beta.5.tgz
+          curl --fail --silent --show-error --max-time 60 --retry 2 -o "$RUNNER_TEMP/old-1.tgz" https://registry.npmjs.org/sigillum-js/-/sigillum-js-2.1.0-beta.6.tgz
+          node scripts/verify-upgrade.mjs --prepare-browser "$RUNNER_TEMP/old-0.tgz" "$RUNNER_TEMP/old-1.tgz"
       - run: scripts/browser/node_modules/.bin/playwright install --with-deps ${{ matrix.engine }}
       - run: node scripts/browser/check.mjs ${{ matrix.engine }}
         env:

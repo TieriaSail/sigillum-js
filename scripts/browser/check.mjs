@@ -31,6 +31,10 @@ const modules = new Map([
   ['/observation.js', observation], ['/visual-lab.js', lab],
   ['/replay.js', replay], ['/sdk.js', sdk], ['/rrweb.js', rrweb], ['/ui.js', ui], ['/peers.js', peers],
 ]);
+modules.set('/cache-upgrade.js', readFileSync('scripts/browser/cache-upgrade.mjs'));
+for (const version of ['2.1.0-beta.5', '2.1.0-beta.6']) {
+  modules.set('/' + version + '.js', readFileSync(join(output, 'upgrade', version, 'dist/index.js')));
+}
 const browser = await playwright[engine].launch({headless: true});
 const passed = [];
 try {
@@ -49,6 +53,20 @@ try {
     });
     try {
       await page.goto('https://example.invalid/');
+      if (scenario.startsWith('upgrade-')) {
+        await page.evaluate(async version => {
+          const older = await import('/' + version + '.js');
+          const current = await import('/sdk.js');
+          const { migrateCache } = await import('/cache-upgrade.js');
+          const { readLegacyChunks } = await import('/observation.js');
+          if (older.SDK_VERSION !== version) throw Error('Wrong historical SDK');
+          await migrateCache(older, current, readLegacyChunks, 'upgrade');
+          await migrateCache(current, older, readLegacyChunks, 'rollback');
+        }, scenario.slice('upgrade-'.length));
+        assert.deepEqual(errors, []);
+        passed.push(scenario);
+        continue;
+      }
       if (scenario === 'action-replay') {
         await page.evaluate(async () => {
           const { default: React, createRoot } = await import('/peers.js');
