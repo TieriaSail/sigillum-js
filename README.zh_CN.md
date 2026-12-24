@@ -487,6 +487,8 @@ export async function capture(storage: SegmentStorage, signal: AbortSignal, reco
 
 动作段通过 ActionJournal 显式传 scope、identityEpoch、policyVersion、sessionId、唯一 recordingId、可选 link 和 signal、storage、sha256 以及 actions、persist、send 三项许可。sha256 对 UTF-8 原串计算小写十六进制摘要。`seal(() => events)` 仅投影允许的动作类型与时间。`flush(send)` 按作用域、代次、录制 ID、段号、摘要匹配 v1 持久回执。默认单次超时 30 秒，远端仍可能收到，重试复用原字节。`close()` 停止接收，`dispose()` 释放本地实例，`erase()` 写入删除标记。删除后不得重用录制 ID。
 
+同步写入中发生撤权时，动作队列与结构归档立即停用，在本次写入结束或抛错后尝试写入删除标记。写入内部调用 `erase()` 返回 `false`，此时还不能确认删除。写入结束后再次调用 `erase()` 核实结果，存储不可用时待恢复后重试。单独调用 `dispose()` 会保留已写数据以便交接。
+
 存储端口需支持持久化条件替换。`createMiniAppStorage(api)` 仅适用于同一运行环境的同步单写入方。多写入方须由宿主串行化。丢失存储后分配新 ID。此入口不启用微信视觉录制和播放。
 
 ### 恢复旧录像与隔离本地存储

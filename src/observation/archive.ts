@@ -1,3 +1,4 @@
+import { revocableWrite } from './revocableWrite';
 import { projectWebEvent } from '../webAccess';
 import type { EventWithTime } from '../types';
 import { counter, identifier } from './link';
@@ -65,8 +66,12 @@ export function createStructureArchive(options: StructureArchiveOptions) {
   function matches(data: { key?: unknown; policy?: unknown }) {
     return data?.key === key && data.policy === policy;
   }
+  const writes = revocableWrite(removeStored);
   function erase() {
     dispose();
+    return writes.erase();
+  }
+  function removeStored() {
     if (!key || !storage) return false;
     try {
       const raw = storage.read(key);
@@ -103,7 +108,8 @@ export function createStructureArchive(options: StructureArchiveOptions) {
         const value = project(snapshot, live);
         if (!value) return false;
         const bytes = JSON.stringify({ key, policy, value });
-        if (bytes.length > limit || !live() || storage.replace(key, null, bytes) !== true) return false;
+        const port = storage;
+        if (bytes.length > limit || !live() || !writes.write(() => port.replace(key, null, bytes) === true)) return false;
         occupied = true;
         return live();
       } catch { return false; }

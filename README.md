@@ -508,6 +508,12 @@ Timed-out I/O may still complete remotely. Retries reuse the same bytes.
 `close()` seals admission, `dispose()` releases local ownership, `erase()`
 writes a permanent local tombstone. Never reuse a recording ID.
 
+If a synchronous write revokes consent, the action journal and structure archive
+stop immediately and attempt deletion when that write returns or throws. An
+`erase()` call inside the write returns `false` until deletion can be confirmed.
+After the write, check `erase()` again. If storage is unavailable, retry when
+it recovers. `dispose()` alone preserves the stored data for handoff.
+
 Provide durable atomic conditional storage. `createMiniAppStorage(api)` is for
 one synchronous writer in a single runtime only. Serialize other writers externally.
 Storage loss needs a new ID. No template compiler or visual player is enabled

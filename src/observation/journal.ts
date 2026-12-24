@@ -1,3 +1,4 @@
+import { revocableWrite } from './revocableWrite';
 import { actionTypes, maxActions } from './actions';
 import { SDK_VERSION } from '../version';
 import { counter, identifier, readRecordingLink, type RecordingLink } from './link';
@@ -69,6 +70,7 @@ export class ActionJournal {
   private readonly binding: string;
   private readonly config: Readonly<Pick<ActionJournalOptions,
     'scope' | 'identityEpoch' | 'sessionId' | 'recordingId' | 'policyVersion' | 'link' | 'storage' | 'sha256'>>;
+  private readonly writes = revocableWrite(() => this.removeStored());
   private enabled = false;
   private sending?: Promise<boolean>;
   private cancel?: () => void;
@@ -184,7 +186,7 @@ export class ActionJournal {
   private save({ raw, queue }: Loaded): boolean {
     const next = JSON.stringify(queue);
     if (!this.live() || next.length > 1048576 ||
-        this.config.storage.replace(this.key, raw, next) !== true) return false;
+        !this.writes.write(() => this.config.storage.replace(this.key, raw, next) === true)) return false;
     this.remember(queue);
     return this.live();
   }
@@ -222,6 +224,10 @@ export class ActionJournal {
   /** A failed erase is observable and retryable. No callback can re-enable this instance. */
   erase(): boolean {
     this.dispose();
+    return this.writes.erase();
+  }
+
+  private removeStored(): boolean {
     if (!this.key) return false;
     try {
       const { storage } = this.config;
