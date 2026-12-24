@@ -20,9 +20,9 @@ const digest = file => createHash('sha256').update(readFileSync(file)).digest('h
 const aemeath = JSON.parse(readFileSync(join(partner,'manifest.json'),'utf8'));
 assert.deepEqual(aemeath, {
   schemaVersion:1, name:'aemeath-js', version:'3.0.0-beta.1', workspaceClean:true,
-  commit:'fbdca10ad978b7f998de56e19bbe7d6d8b4d7729',
+  commit:'1f1524bb83e728a1b067328d459104ef8e5a6338',
   lockHash:'15e8c9be787df50a87d05b7498f750337cb3d7a7dfed90eab56c50774634c61d',
-  archiveHash:'68a001a61f22c0080230968b17376ff66ff8afe6ec078a30038ba433be793741',
+  archiveHash:'9f77cf97297e4b69cfe397eccd2ad76bb75a931a7117c5e2f02c3123ba51c42b',
 });
 assert.equal(digest(packed), aemeath.archiveHash);
 const dir = join(output,'joint');

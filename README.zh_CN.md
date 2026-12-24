@@ -463,6 +463,10 @@ v2.0 为小程序环境（rrweb 无法工作）提供语义化用户行为追踪
 
 **从 2.x 接入。** 旧的 `detectRecordingSource` 和 `detectRecordingSourceWithReason` 仅按首事件推测来源。`ReplayRouter` 继续支持裸数据和 v1，自定义打包的 v1 Web 录像仍需配置原 `unpackFn`。Web 字段映射不处理动作数据。要拒绝有歧义的裸数据，先调用 `readRecording`，遇到 `source === null` 时停止并检查 `reason`。v2 信封始终严格校验。动作段的 sessionId 必须是 1–128 位字母、数字、点、下划线、冒号或连字符。读取后只保留会话标识、动作类型与时间，重新计算时间范围，丢弃额外元数据。SDK 3.x 与录像协议版本独立。可运行示例覆盖旧缓存导入、动作段持久化、重试与删除。下方 Web 代码在已获授权且文档加载完成后执行，调用方提供存储、撤权信号和唯一 ID。
 
+事件时间戳允许相同，不能倒退。Web 本地结构录制发现事件倒序或会话时长为负时，`exportRecording()` 返回 `null`。结构存档在保存和重开时都会检查顺序。无效输入不会占用空存档的写入机会。严格读取也会检查导入缓存的跨片顺序，保留事件原有次序。
+
+v2 Web 分片可以统一省略 `sessionId`，也可以统一使用同一个非空字符串。隔离播放器会核对缺片数和缺失事件数。每个缺片至少对应一个事件，单片 200 个事件的上限仅适用于动作。无法成立的组合报告 `invalid`。
+
 <!-- observation-example -->
 ```ts
 import { SessionRecorder } from 'sigillum-js'

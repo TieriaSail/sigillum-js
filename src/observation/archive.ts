@@ -1,5 +1,5 @@
 import { revocableWrite } from './revocableWrite';
-import { projectWebEvent } from '../webAccess';
+import { hasStructureTimeline, projectWebEvent } from '../webAccess';
 import type { EventWithTime } from '../types';
 import { counter, identifier } from './link';
 import type { SegmentStorage } from './journal';
@@ -41,7 +41,7 @@ function project(input: unknown, live: () => boolean) {
     remaining -= result.nodes;
     events.push(result.event);
   }
-  if (!live() || !events.some(event => event.type === 2)) return;
+  if (!live() || !hasStructureTimeline(events, startTime, endTime)) return;
   return { sigillum: true, schemaVersion: 1, source: 'web', sdkVersion, exportedAt,
     recording: { captureMode: 'structure', sessionId, startTime, endTime, duration: endTime - startTime, events } };
 }

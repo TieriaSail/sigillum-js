@@ -4,10 +4,58 @@ function expect(value, step) {
   if (!value) throw Error('Host check failed at ' + step);
 }
 
+// Exercise the packed entry points with deterministic host deliveries and a real DOM.
+function checkBoundaries(logging, replay, document, boundary) {
+  let push, now = NaN;
+  class Observer {
+    static supportedEntryTypes = ['resource'];
+    constructor(callback) { push = entries => callback({ getEntries:() => entries }); }
+    observe() {}
+    disconnect() {}
+  }
+  const diagnostics = logging.startWebDiagnostics({ ...boundary,mode:'local',performance:true,allowExport:true },
+    Object.assign(new EventTarget(),{ PerformanceObserver:Observer, performance:{ now:() => now } }));
+  const entry = { entryType:'resource', startTime:11, duration:4 };
+  try {
+    diagnostics.route();
+    push([entry]);
+    now = 10;
+    diagnostics.route();
+    push([null,entry]);
+    const { points } = JSON.parse(diagnostics.exportJSON());
+    expect(points.length === 1 && points[0].view === 3 && points[0].value === 4, 'visit recovery');
+  } finally { diagnostics.stop(); }
+
+  let bytes = null;
+  const control = new AbortController();
+  const storage = { read:() => bytes, replace(key,old,next) {
+    if (bytes !== old) return false;
+    bytes = next;
+    return true;
+  } };
+  const options = { ...boundary,storage,signal:control.signal,recordingId:'structure',persist:true };
+  const file = times => ({ sigillum:true,schemaVersion:1,source:'web',sdkVersion:'3',exportedAt:10,
+    recording:{ captureMode:'structure',sessionId:'demo',startTime:0,endTime:10,
+      events:times.map(timestamp => ({ type:2,timestamp,data:{ node:{ type:0,id:1,childNodes:[] } } })) } });
+  const archive = replay.createStructureArchive(options);
+  expect(!archive.save(file([2,1])) && bytes === null, 'invalid recording left storage untouched');
+  expect(archive.save(file([1,1,2])), 'tied timestamps');
+  archive.dispose();
+  const reopened = replay.createStructureArchive(options);
+  const root = document.querySelector('main');
+  const player = replay.createSafeReplay(root,JSON.stringify(reopened.read()),control.signal);
+  expect(player.status().position === 1 && player.status().visual, 'reopened baseline');
+  player.seek(1);
+  expect(player.status().position === 2, 'reopened seek');
+  control.abort();
+  expect(!root.childElementCount && !reopened.read() && player.status().disposed, 'release reopened player');
+}
+
 // Both modules are optional in the application. Import order is controlled by the caller.
 export function start(logging, replay, document) {
   let time = 0, serial = 0, permitted = true;
   const boundary = { scope:'demo', identityEpoch:1, policyVersion:'p1' };
+  checkBoundaries(logging,replay,document,boundary);
   const session = new logging.ObservationSession({ ...boundary, id:() => 'demo-' + ++serial,
     monotonic:() => time, wall:() => 1700000000000 + time, grant:{ mode:'send', policyVersion:'p1' } });
   session.startView('home');

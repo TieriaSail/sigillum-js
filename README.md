@@ -468,6 +468,10 @@ With dependencies installed in the 3.x checkout, run `npm run example:observatio
 
 **From 2.x.** The legacy `detectRecordingSource` and `detectRecordingSourceWithReason` infer a source from the first event. `ReplayRouter` keeps raw and v1 behavior, including a matching `unpackFn` for packed Web recordings. Web aliases do not apply to actions. To reject ambiguous raw data, call `readRecording` first and stop on `source === null` to inspect `reason`. The router validates v2 envelopes strictly. Use 1–128 ASCII letters, digits, dots, underscores, colons or hyphens for the action session ID. The reader keeps the session ID, action types and timestamps, derives the time range and discards extra metadata. Recording versions are independent of SDK versions. The runnable example covers legacy cache import, action persistence, retries and erasure. Run the Web function below after consent and page load, with your storage, revocation signal and unique ID.
 
+Event timestamps may tie but must never decrease. With local Web access, a backwards event or a negative session duration makes `exportRecording()` return `null`. The structure archive validates order on save and reopen. A rejected input leaves an empty archive available for a valid save. Strict reads include order checks across imported cache rows and preserve the original event order.
+
+For v2 Web segments, omit `sessionId` or provide a nonempty string consistently across the recording. The isolated player checks missing segments against the number of missing events. Every missing segment needs at least one event. The upper bound of 200 per segment applies only to actions. Impossible combinations report `invalid`.
+
 <!-- observation-example -->
 ```ts
 import { SessionRecorder } from 'sigillum-js'

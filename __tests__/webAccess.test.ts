@@ -340,3 +340,19 @@ it('does not reuse a stale structure after observing its deletion', async () => 
   expect(reopened.erase()).toBe(false);
   expect(row).toBe(prior);
 });
+
+it.each(['reversed events','reversed duration','equal timestamps'])('checks local recording order on export: %s',async scenario => {
+  const rec = new SessionRecorder({ webAccess:fixture().webAccess });
+  let stamp = 1000;
+  const now = vi.spyOn(Date,'now').mockImplementation(() => stamp);
+  try {
+    rec.start();
+    hooks.emit(tree());
+    hooks.emit({ ...tree(), timestamp:scenario === 'reversed events' ? 1 : 2 });
+    stamp = scenario === 'reversed duration' ? 999 : 1001;
+    await rec.stop();
+    const result = rec.exportRecording();
+    if (scenario === 'equal timestamps') expect(result?.recording.events).toHaveLength(2);
+    else expect(result).toBeNull();
+  } finally { now.mockRestore(); rec.destroy(); }
+});

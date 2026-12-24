@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { detectRecordingSource } from 'sigillum-js';
-import { createRecordingIndex, locateFeedback, exportRecordingDiagnostics, ActionJournal, createMiniAppStorage, readLegacyChunks, readRecording } from 'sigillum-js/observation';
+import { createStructureArchive, createRecordingIndex, locateFeedback, exportRecordingDiagnostics, ActionJournal, createMiniAppStorage, readLegacyChunks, readRecording } from 'sigillum-js/observation';
 
 // A 2.x hint can classify a partial stream. Check the strict result before playback.
 const partial = { events: [{ type: 3, timestamp: 1, data: {} }] };
@@ -30,6 +30,19 @@ const storage = createMiniAppStorage({
   setStorageSync: (key, value) => { entries.set(key, value); },
   getStorageInfoSync: () => ({ keys: [...entries.keys()] }),
 });
+// Reject a clock reversal before writing, then save two snapshots taken in the same millisecond.
+const capture = new AbortController();
+const archive = createStructureArchive({ scope:'demo',identityEpoch:1,recordingId:'web',policyVersion:'p',
+  signal:capture.signal,persist:true,storage });
+const structure = times => ({ sigillum:true,schemaVersion:1,source:'web',sdkVersion:'3',exportedAt:10,
+  recording:{ captureMode:'structure',sessionId:'demo',startTime:0,endTime:10,
+    events:times.map(timestamp => ({ type:2,timestamp,data:{ node:{ type:0,id:1,childNodes:[] } } })) } });
+assert.equal(archive.save(structure([2,1])), false);
+assert.equal(archive.save(structure([1,1])), true);
+assert.equal(JSON.parse(exportRecordingDiagnostics(JSON.stringify(archive.read()),true)).state, 'ready');
+capture.abort();
+assert.equal(archive.read(), undefined);
+
 const consent = new AbortController();
 const options = {
   scope: 'demo', identityEpoch: 1, sessionId: 's1', recordingId: 'rec1',

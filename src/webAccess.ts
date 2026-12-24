@@ -36,6 +36,13 @@ function field(value: unknown, name: string): unknown {
   return Object.getOwnPropertyDescriptor(value, name)?.value;
 }
 
+// Called only on projected events. Never reorder tied snapshots or invent a clock.
+export function hasStructureTimeline(events: readonly EventWithTime[], start: number, end: number) {
+  return safeNumber(start) && safeNumber(end) && end >= start &&
+    events.some(event => event.type === 2) &&
+    events.every((event, i) => !i || event.timestamp >= events[i - 1].timestamp);
+}
+
 export function projectWebEvent(event: EventWithTime, remainingNodes: number):
   { event: EventWithTime; nodes: number } | undefined {
   try {

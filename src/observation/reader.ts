@@ -94,6 +94,10 @@ function decodeRecording(data: unknown, mapping: FieldMapping[] | undefined, pro
         if (!recording) return fail('Invalid action projection');
         return { source: 'miniapp', schemaVersion: 2, recording, ...(link ? { link } : {}) };
       }
+      // In a segment identity tuple, JSON encodes both absent and null as null.
+      const sessionId = field(payload, 'sessionId');
+      if (sessionId !== undefined && (typeof sessionId !== 'string' || !sessionId))
+        return fail('Invalid Web session');
     }
     const recording = version !== 2 && mapping?.length
       ? new FieldMapper(mapping).fromServer(payload) : payload;
@@ -135,12 +139,15 @@ function detectStream(raw: object, projection: boolean): DetectResult {
   const historical = typeof sessionId === 'string' && !!sessionId &&
     Number.isFinite(start) && Number.isFinite(end) && end >= start && field(raw, 'duration') === end - start;
   let webMarker = false, interaction = false;
+  let previous = 0;
   for (let i = 0; i < events.length; i++) {
     const event = field(events, String(i));
     const type = field(event, 'type'), data = field(event, 'data');
-    if (!counter(field(event, 'timestamp')) || !data || typeof data !== 'object' || Array.isArray(data)) {
+    const timestamp = field(event, 'timestamp');
+    if (!counter(timestamp) || timestamp < previous || !data || typeof data !== 'object' || Array.isArray(data)) {
       return { source: null, reason: 'Malformed event' };
     }
+    previous = timestamp;
     if (actions) {
       if (!actionTypes.has(type)) return { source: null, reason: 'Unknown or mixed action stream' };
     } else {

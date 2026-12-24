@@ -1,6 +1,7 @@
 import { TimelinePlayer } from '../replay/TimelinePlayer';
 import { projectWebEvent } from '../webAccess';
 import type { EventWithTime } from '../types';
+import { maxActions } from './actions';
 import { readForProjection } from './reader';
 
 type Tree = { type: number; tagName?: string; childNodes?: Tree[] };
@@ -34,8 +35,13 @@ function parse(text: string) {
       if (identity !== undefined && identity !== key) throw Error('Mixed recordings');
       identity = key;
       if (previous && (h.index! <= previous.index! || h.firstSeq! <= previous.lastSeq!)) throw Error('Overlapping segments');
-      if (h.index !== (previous ? previous.index! + 1 : 0) ||
-          h.firstSeq !== (previous ? previous.lastSeq! + 1 : 0)) missing = true;
+      const missingSegments = previous ? h.index! - previous.index! - 1 : h.index!;
+      const missingEvents = previous ? h.firstSeq! - previous.lastSeq! - 1 : h.firstSeq!;
+      // A plausible absolute offset can still contradict the preceding chunk.
+      if (missingEvents < missingSegments ||
+          (source === 'miniapp' && missingSegments > 0 && missingEvents > missingSegments * maxActions))
+        throw Error('Impossible segment range');
+      if (missingSegments || missingEvents) missing = true;
       previous = h;
     }
     if (points.length + rec.events.length > 20000) throw Error('Event limit');

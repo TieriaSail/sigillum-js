@@ -19,7 +19,7 @@
  */
 
 import { record } from 'rrweb';
-import { projectWebEvent, readWebAccess, type LocalGrant, type WebAccess } from './webAccess';
+import { hasStructureTimeline, projectWebEvent, readWebAccess, type LocalGrant, type WebAccess } from './webAccess';
 import { observeHistory } from './observeHistory';
 import { diagnosticError } from './uploadResult';
 import { copyChunk } from './copyChunk';
@@ -1618,7 +1618,7 @@ export class SessionRecorder {
 
     if (this.restricted) {
       if (!this.access?.canExport || this.access.signal.aborted || this.disabled ||
-          !this.events.some(event => event.type === 2)) return null;
+          !hasStructureTimeline(this.events, this.startTime, this.endTime)) return null;
       return {
         sigillum: true, schemaVersion: SIGILLUM_SCHEMA_VERSION, source: 'web',
         sdkVersion: SDK_VERSION, exportedAt: Date.now(),
