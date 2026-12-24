@@ -58,6 +58,15 @@ function checkBoundaries(logging, replay, document, boundary) {
   expect(player.status().position === 1 && player.status().visual, 'reopened baseline');
   player.seek(1);
   expect(player.status().position === 2, 'reopened seek');
+  // An earlier host listener can prevent delivery to the second player.
+  const interrupted = new AbortController();
+  interrupted.signal.addEventListener('abort', event => event.stopImmediatePropagation(), { capture:true });
+  const sibling = replay.createSafeReplay(root,JSON.stringify(reopened.read()),interrupted.signal);
+  expect(root.childElementCount === 2 && sibling.status().visual, 'mounted sibling');
+  interrupted.abort();
+  sibling.seek(1);
+  expect(root.childElementCount === 1 && sibling.status().disposed && player.status().visual,
+    'interrupted abort only releases its own player');
   control.abort();
   expect(!root.childElementCount && !reopened.read() && player.status().disposed, 'release reopened player');
 }

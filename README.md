@@ -512,6 +512,8 @@ Timed-out I/O may still complete remotely. Retries reuse the same bytes.
 `close()` seals admission, `dispose()` releases local ownership, `erase()`
 writes a permanent local tombstone. Never reuse a recording ID.
 
+While an instance is active it remembers up to 32 pending digests. Replacing a known segment, extending a closed queue or moving the next segment behind the acknowledged sequence or time yields `gap`. Sending stops without rewriting the conflicting row. Recover the original row before retrying. A new instance can check only the history retained in storage.
+
 To hand off the same recording, call `dispose()` before reopening it with the same binding and a valid grant. Disposal stops local attempts and leaves pending bytes for the next owner. A delayed receipt or abort from the retired instance cannot advance or delete the new queue. Share the signal when revocation must apply to both. Calling `erase()` explicitly still requests durable deletion, even after disposal.
 
 Keep action timestamps nondecreasing across segments. Equal times are valid. A reversed segment makes `seal()` return `false` without consuming an index or sequence number. Start a new recording ID if the clock restarts. The queue retains the latest event time after delivery. Older pending segments supply their own tail time. An older empty queue has no time to recover, so the next segment establishes the reference. A restored queue with inconsistent times reports `gap` and stops before sending.
@@ -547,7 +549,7 @@ player?.play();
 consent.abort();
 ```
 
-If consent cannot be monitored, mounting returns undefined. Abort the signal or call destroy() before discarding the handle. A failed mount removes only its own projection.
+If consent cannot be monitored, mounting returns undefined. Abort the signal or call destroy() before discarding the handle. A failed mount removes only its own projection. If another listener interrupts abort delivery, the next frame, command or status read checks the signal again. Call `destroy()` directly for immediate removal in a paused view under those conditions. A synchronous scheduler error during a command retires that view and propagates the original error. A seek during a seek is coalesced into one follow-up redraw.
 
 - After consent, pass a legacy recording, rrweb event array, v1/v2 JSON or ordered v2 segments of one recording. Limits are 4194304 UTF-16 units, 256 segments, 20000 events and 20000 snapshot nodes. Invalid files throw. Each player has independent `play/pause/seek/speed/status/destroy` controls. It draws structure and action markers only. Original text, styles, forms and external resources are excluded. Gaps and unsupported mutations invalidate the view until a fresh snapshot. Keep the existing `ReplayRouter` for trusted content.
 - `exportRecordingDiagnostics(text, allowed)` returns aggregate metadata only or `undefined` without permission. `actions-only` indicates no baseline, `gap` marks missing data, `invalid` marks unreadable input. `ActionJournal.diagnosticState()` reports `ready`, `forbidden`, `gap`, `queued` or `unindexed`. Acknowledgement does not establish search visibility. Run `node examples/observation.mjs` after building.

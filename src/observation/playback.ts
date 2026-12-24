@@ -91,22 +91,24 @@ export function createSafeReplay(container: HTMLElement, text: string, signal: A
   const shadow = root.attachShadow({ mode: 'closed' });
   const status = doc.createElement('output'), stage = doc.createElement('div');
   shadow.append(status,stage);
-  let disposed = false, shown = -1;
+  let shown = -1;
   let active: Tree | undefined;
   const start = points[0].timestamp;
   function draw(node: Tree, parent: HTMLElement) {
-    if (disposed) return;
+    if (!view) return;
     if (node.type === 3) { parent.append('•••'); return; }
     if (!node.childNodes) return;
     // No source tags, attributes, URLs, scripts, CSS or form values enter the document.
-    const block = doc.createElement('div');
+    const block = parent.ownerDocument.createElement('div');
     block.style.cssText = 'padding:4px;margin:3px;border:1px solid #bac8d6;border-radius:3px';
     if (node.tagName) block.textContent = node.tagName;
     parent.append(block);
     for (const child of node.childNodes) draw(child,block);
   }
   function render(time: number) {
-    if (disposed) return;
+    const currentView = live();
+    if (!currentView) return;
+    const { stage, status } = currentView;
     if (shown >= 0 && points[shown].timestamp > start + time) {
       shown = -1;
       active = undefined;
@@ -123,51 +125,90 @@ export function createSafeReplay(container: HTMLElement, text: string, signal: A
       if (active) draw(active,stage);
     }
     // DOM hooks can synchronously revoke consent and clear the timeline.
-    if (disposed) return;
+    if (!live()) return;
     const current = points[shown];
     status.textContent = [Math.round(time) + ' ms', current.label, current.gap ? 'gap' : '',
       !active && summary.source === 'web' ? 'actions-only' : ''].filter(Boolean).join(' · ');
   }
   const player = new TimelinePlayer({ events: points.map(({ timestamp }) => ({ type:'custom', timestamp, data:{} })),
     onProgress: render });
-  function unmount() {
-    try { root.remove(); }
-    catch {
-      try { root.parentNode?.removeChild(root); } catch { /* disconnected host */ }
-    }
+  const duration = player.getDuration();
+  // A retained status handle must not keep the detached document, grant or
+  // the timeline's private array of events alive.
+  const mounted = { root, stage, status, player, signal };
+  let view: typeof mounted | undefined = mounted;
+  function live() {
+    if (!view) return;
+    // Earlier abort listeners may stop event delivery. Check the signal
+    // itself on mount, every frame and every public operation.
+    try { if (view.signal.aborted === false) return view; }
+    catch { /* the grant can no longer be verified */ }
+    destroy();
+    return undefined;
+  }
+  function unmount(node: HTMLElement) {
+    try { node.remove(); }
+    catch { /* the host may have detached or wrapped remove() */ }
+    try { node.parentNode?.removeChild(node); } catch { /* disconnected host */ }
   }
   function destroy() {
-    if (disposed) return;
-    disposed = true;
+    if (!view) return;
+    const { root, stage, status, signal, player } = view;
+    view = undefined;
     active = undefined;
     points.length = 0;
     // A host hook failing during teardown must not leave the projection visible.
     try { signal.removeEventListener('abort', destroy); } catch { /* already inert */ }
     try { player.destroy(); } catch { /* the scheduler may have gone away */ }
     try { stage.replaceChildren(); status.textContent = ''; } catch { /* detach the whole view below */ }
-    unmount();
+    unmount(root);
   }
   try {
     signal.addEventListener('abort', destroy, { once: true });
-    if (disposed || signal.aborted !== false) { destroy(); return; }
+    if (!live()) return;
   } catch { destroy(); return; }
   try {
     render(0);
-    if (!disposed) container.append(root);
+    if (live()) container.append(root);
     // A wrapping append may revoke consent before it inserts the node.
-    if (disposed) { unmount(); return; }
+    if (!live()) { unmount(root); return; }
   } catch (error) {
-    if (disposed) unmount();
+    if (!view) unmount(root);
     else destroy();
     throw error;
   }
+  function control(apply: (timeline: TimelinePlayer) => void) {
+    const current = live();
+    if (!current) return;
+    try { apply(current.player); }
+    catch (error) {
+      // A failed scheduler may already have changed the timeline state.
+      destroy();
+      throw error;
+    }
+  }
+  let seeking = false, requested: number | undefined;
   return {
-    play() { if (!disposed) player.play(); },
-    pause() { if (!disposed) player.pause(); },
-    seek(ms: number) { if (!disposed && Number.isFinite(ms)) player.seekTo(ms); },
-    speed(rate: number) { if (!disposed) player.setSpeed(rate); },
-    status: () => ({ ...summary, disposed, position: shown, visual: !!active,
-      label: disposed ? undefined : points[shown]?.label, duration: player.getDuration() }),
+    play() { control(timeline => timeline.play()); },
+    pause() { control(timeline => timeline.pause()); },
+    seek(ms: number) {
+      if (!live() || !Number.isFinite(ms)) return;
+      // TimelinePlayer suppresses nested progress callbacks. Coalesce a
+      // synchronous burst into one follow-up, without recursive redraws.
+      if (seeking) { requested = ms; return; }
+      seeking = true;
+      try {
+        control(timeline => timeline.seekTo(ms));
+        const latest = requested;
+        if (latest !== undefined) control(timeline => timeline.seekTo(latest));
+      } finally { seeking = false; requested = undefined; }
+    },
+    speed(rate: number) { control(timeline => timeline.setSpeed(rate)); },
+    status: () => {
+      const disposed = !live();
+      return { ...summary, disposed, position: shown, visual: !!active,
+        label: disposed ? undefined : points[shown]?.label, duration };
+    },
     destroy,
   };
 }

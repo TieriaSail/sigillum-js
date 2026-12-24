@@ -78,7 +78,7 @@ export class ActionJournal {
   private cancel?: () => void;
   private readonly timeout: number;
   private readonly signal?: AbortSignal;
-  private cursor?: Pick<Queue, 'firstIndex' | 'firstSeq' | 'nextIndex' | 'nextSeq' | 'lastTimestamp' | 'closed'>;
+  private cursor?: Omit<Queue, 'binding' | 'pending'> & { hashes: string[] };
   private readonly abort = () => { if (this.enabled) this.erase(); };
 
   constructor(options: ActionJournalOptions) {
@@ -146,7 +146,9 @@ export class ActionJournal {
 
   private remember(queue: Queue): void {
     const { firstIndex, firstSeq, nextIndex, nextSeq, lastTimestamp, closed } = queue;
-    this.cursor = { firstIndex, firstSeq, nextIndex, nextSeq, lastTimestamp, closed };
+    // Remember at most 32 digests, never a second copy of the recording.
+    this.cursor = { firstIndex, firstSeq, nextIndex, nextSeq, lastTimestamp, closed,
+      hashes: queue.pending.map(item => item.sha256) };
   }
 
   /** Validate restored bytes before use. A missing or corrupt prefix blocks all later sends. */
@@ -167,9 +169,13 @@ export class ActionJournal {
         queue.nextIndex !== queue.firstIndex + queue.pending.length) return;
     // One segment contains 1..200 events. Both positions have to move
     // together, even when all pending events have already been acknowledged.
-    if (previous && ((previous.closed && !queue.closed) ||
+    if (previous && ((previous.closed && (!queue.closed || queue.nextIndex !== previous.nextIndex)) ||
         !advances(queue.firstIndex - previous.firstIndex, queue.firstSeq - previous.firstSeq) ||
         !advances(queue.nextIndex - previous.nextIndex, queue.nextSeq - previous.nextSeq))) return;
+    // If storage drained the whole observed prefix, the new head must also
+    // be reachable from its end, even when the newer row is already empty.
+    if (previous && queue.firstIndex >= previous.nextIndex &&
+        !advances(queue.firstIndex - previous.nextIndex, queue.firstSeq - previous.nextSeq)) return;
     if (queue.lastTimestamp !== undefined && (!counter(queue.lastTimestamp) || queue.nextSeq === 0)) return;
     let nextSeq = queue.firstSeq;
     let tail: number | undefined;
@@ -177,15 +183,21 @@ export class ActionJournal {
       const item = queue.pending[i];
       if (item.index !== i + queue.firstIndex || typeof item.bytes !== 'string' ||
           item.bytes.length > 262144 || !digest(item.sha256) || this.config.sha256(item.bytes) !== item.sha256) return;
+      if (previous && item.index < previous.nextIndex &&
+          item.sha256 !== previous.hashes[item.index - previous.firstIndex]) return;
       const data = JSON.parse(item.bytes);
       const events = project(data.recording?.events, () => this.live());
       if (!events || readRecording(data).source !== 'miniapp' ||
           this.encode(events, item.index, nextSeq, data.sdkVersion) !== item.bytes) return;
       if (tail !== undefined && events[0].timestamp < tail) return;
+      if (previous?.lastTimestamp !== undefined && item.index >= previous.nextIndex &&
+          events[0].timestamp < previous.lastTimestamp) return;
       tail = events[events.length - 1].timestamp;
       nextSeq += events.length;
     }
-    if (!this.live() || !counter(nextSeq) || nextSeq !== queue.nextSeq) return;
+    // A digest adapter can synchronously close or advance this instance.
+    // Do not replace its newer checkpoint with the older read in progress.
+    if (!this.live() || previous !== this.cursor || !counter(nextSeq) || nextSeq !== queue.nextSeq) return;
     if (tail !== undefined) {
       if (queue.lastTimestamp !== undefined && queue.lastTimestamp !== tail) return;
       // Recover the tail from verified old segments before the next save drains them.

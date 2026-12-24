@@ -80,6 +80,10 @@ try {
       recordingId: options.recordingId, index: segment.index,
       sha256: segment.sha256, status: 'duplicate', durable: true };
   }));
+  // A closed queue accepts receipts, but never another segment.
+  // 分段全部确认后，已关闭的队列仍不再接收动作。
+  assert.equal(resumed.diagnosticState(), 'unindexed');
+  assert.equal(resumed.seal(() => [{ type: 'tap', timestamp: 1700000000001 }]), false);
   nextConsent.abort();
   assert.ok(resumed.erase());
   assert.equal(resumed.seal(() => []), false);
