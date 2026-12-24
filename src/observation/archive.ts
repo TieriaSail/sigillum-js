@@ -59,9 +59,12 @@ export function createStructureArchive(options: StructureArchiveOptions) {
   let signal: AbortSignal | undefined;
   let storage: SegmentStorage | undefined;
   const live = () => enabled && signal?.aborted === false;
+  // A detached listener may still fire after another owner has reopened this key.
+  function onAbort() { if (enabled) erase(); }
   function dispose() {
+    if (!enabled) return;
     enabled = false;
-    try { signal?.removeEventListener('abort', erase); } catch { /* already detached */ }
+    try { signal?.removeEventListener('abort', onAbort); } catch { /* already detached */ }
   }
   function matches(data: { key?: unknown; policy?: unknown }) {
     return data?.key === key && data.policy === policy;
@@ -90,8 +93,9 @@ export function createStructureArchive(options: StructureArchiveOptions) {
       key = JSON.stringify(['sigillum-structure-v1', scope, epoch, recordingId]);
       policy = version;
       storage = field(options, 'storage');
-      signal.addEventListener('abort', erase, { once: true });
-      enabled = !signal.aborted;
+      enabled = true;
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
     }
   } catch { dispose(); }
   return {

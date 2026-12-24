@@ -66,7 +66,12 @@ assert.equal(readRecording(JSON.parse(pending.bytes)).schemaVersion, 2);
 journal.dispose();
 assert.equal(journal.diagnosticState(), 'forbidden');
 
-const resumed = new ActionJournal(options);
+// This demo grants the second owner its own signal for the same queue.
+// 使用独立信号交接同一队列。若需共同撤权，两个实例可使用同一授权信号。
+const nextConsent = new AbortController();
+const resumed = new ActionJournal({ ...options,signal:nextConsent.signal });
+consent.abort();
+assert.equal(resumed.diagnosticState(), 'queued');
 try {
   assert.ok(await resumed.flush(async segment => {
     assert.deepEqual(segment, pending);
@@ -75,7 +80,7 @@ try {
       recordingId: options.recordingId, index: segment.index,
       sha256: segment.sha256, status: 'duplicate', durable: true };
   }));
-  consent.abort();
+  nextConsent.abort();
   assert.ok(resumed.erase());
   assert.equal(resumed.seal(() => []), false);
   console.log('Sigillum OK · legacy cache, strict read, projection, retry and local erasure');

@@ -6,6 +6,12 @@ function expect(value, step) {
 
 // Exercise the packed entry points with deterministic host deliveries and a real DOM.
 function checkBoundaries(logging, replay, document, boundary) {
+  let reads = 0;
+  const clock = new logging.ObservationSession({ ...boundary,grant:{ mode:'local',policyVersion:'p1' },
+    wall:() => { clock.pause(); return 1; },
+    get monotonic() { reads++; return () => 1; } });
+  expect(!clock.snapshot() && clock.status().paused && !reads, 'no clock lookup after pause');
+  clock.destroy();
   let push, now = NaN;
   class Observer {
     static supportedEntryTypes = ['resource'];
@@ -37,11 +43,16 @@ function checkBoundaries(logging, replay, document, boundary) {
   const file = times => ({ sigillum:true,schemaVersion:1,source:'web',sdkVersion:'3',exportedAt:10,
     recording:{ captureMode:'structure',sessionId:'demo',startTime:0,endTime:10,
       events:times.map(timestamp => ({ type:2,timestamp,data:{ node:{ type:0,id:1,childNodes:[] } } })) } });
-  const archive = replay.createStructureArchive(options);
+  const retired = new AbortController();
+  // A host adapter can leave a native listener installed after disposal.
+  retired.signal.removeEventListener = () => {};
+  const archive = replay.createStructureArchive({ ...options,signal:retired.signal });
   expect(!archive.save(file([2,1])) && bytes === null, 'invalid recording left storage untouched');
   expect(archive.save(file([1,1,2])), 'tied timestamps');
   archive.dispose();
   const reopened = replay.createStructureArchive(options);
+  retired.abort();
+  expect(reopened.read()?.recording.events.length === 3, 'archive ownership after handoff');
   const root = document.querySelector('main');
   const player = replay.createSafeReplay(root,JSON.stringify(reopened.read()),control.signal);
   expect(player.status().position === 1 && player.status().visual, 'reopened baseline');
@@ -56,7 +67,13 @@ export function start(logging, replay, document) {
   let time = 0, serial = 0, permitted = true;
   const boundary = { scope:'demo', identityEpoch:1, policyVersion:'p1' };
   checkBoundaries(logging,replay,document,boundary);
-  const session = new logging.ObservationSession({ ...boundary, id:() => 'demo-' + ++serial,
+  let duringId;
+  const session = new logging.ObservationSession({ ...boundary, id:() => {
+      const run = duringId;
+      duringId = undefined;
+      run?.();
+      return 'demo-' + ++serial;
+    },
     monotonic:() => time, wall:() => 1700000000000 + time, grant:{ mode:'send', policyVersion:'p1' } });
   session.startView('home');
   const feedbackGrant = { allowed:() => true, allowExport:() => true };
@@ -75,7 +92,8 @@ export function start(logging, replay, document) {
   expect(player.status().visual && playerRoot.childElementCount === 1, 'mount');
   const first = link.recordings.begin('take-a', 0);
   time = 6200;
-  const slow = session.startAction('refresh').request();
+  const refresh = session.startAction('refresh');
+  const slow = refresh.request();
   time = 7000;
   expect(first.end(7000), 'first range');
   session.startView('home');
@@ -86,6 +104,7 @@ export function start(logging, replay, document) {
   expect(link.feedback.mark('R2', fast.completion(), 'take-b'), 'early return');
   time = 8000;
   expect(link.feedback.mark('R1', slow.completion()) && second.end(1000), 'late return');
+  expect(refresh.end('success'), 'complete the original action');
   expect(!link.feedback.mark('R1', slow.completion()) && !second.end(1000), 'repeat completion');
   const feedback = link.feedback.exportJSON(), recordings = link.recordings.exportJSON();
   const lookup = id => replay.locateFeedback(id, feedback, recordings, { ...boundary,
@@ -117,6 +136,12 @@ export function start(logging, replay, document) {
       controller.abort();
       expect(player.status().disposed && !playerRoot.childElementCount, 'cleared projection');
       expect(session.startResource()?.completion()?.viewId === b.link.viewId, 'logger after abort');
+      const pending = session.startResource();
+      duringId = () => session.startView('replacement');
+      expect(!session.startAction('interrupted'), 'view changed during action creation');
+      const completion = pending.completion();
+      expect(session.status().open === 1 && completion.viewId === b.link.viewId &&
+        completion.observedViewId === session.snapshot().viewId, 'preserve a previously dispatched request');
       session.destroy();
     },
   };

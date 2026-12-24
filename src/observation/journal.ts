@@ -79,7 +79,7 @@ export class ActionJournal {
   private readonly timeout: number;
   private readonly signal?: AbortSignal;
   private cursor?: Pick<Queue, 'firstIndex' | 'firstSeq' | 'nextIndex' | 'nextSeq' | 'lastTimestamp' | 'closed'>;
-  private readonly abort = () => { this.erase(); };
+  private readonly abort = () => { if (this.enabled) this.erase(); };
 
   constructor(options: ActionJournalOptions) {
     const data = (key: keyof ActionJournalOptions) => Object.getOwnPropertyDescriptor(options, key)?.value;
@@ -105,8 +105,8 @@ export class ActionJournal {
       this.signal = signal;
       try {
         signal.addEventListener('abort', this.abort, { once: true });
-        if (signal.aborted) this.erase();
-      } catch { this.enabled = false; }
+        if (signal.aborted) this.abort();
+      } catch { this.dispose(); }
     }
   }
 
@@ -128,6 +128,7 @@ export class ActionJournal {
 
   /** Stop local work without deleting rows, e.g. before handing off to a new sender. */
   dispose(): void {
+    if (!this.enabled) return;
     this.enabled = false;
     this.cancel?.();
     try { this.signal?.removeEventListener('abort', this.abort); } catch { /* stopped */ }
@@ -256,16 +257,26 @@ export class ActionJournal {
 
   private attempt(send: (segment: Segment) => Promise<unknown>, segment: Segment): Promise<unknown> {
     return new Promise(resolve => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const clear = () => {
+        if (timer === undefined) return;
+        try { clearTimeout(timer); } catch { /* a retired timer cannot finish a later attempt */ }
+      };
       const finish = (value?: unknown) => {
         if (this.cancel !== finish) return;
         this.cancel = undefined;
-        clearTimeout(timer);
         resolve(value);
+        clear();
       };
-      const timer = setTimeout(() => finish(), this.timeout);
+      // Register first: the scheduler can expire or dispose this attempt before
+      // returning its handle. In that case there is no request to dispatch.
       this.cancel = finish;
-      try { Promise.resolve(send(segment)).then(finish, () => finish()); }
-      catch { finish(); }
+      try {
+        timer = setTimeout(() => finish(), this.timeout);
+        if (this.cancel !== finish) { clear(); return; }
+        if (!this.live()) { finish(); return; }
+        Promise.resolve(send(segment)).then(finish, () => finish());
+      } catch { finish(); }
     });
   }
 

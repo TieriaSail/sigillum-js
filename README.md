@@ -512,6 +512,8 @@ Timed-out I/O may still complete remotely. Retries reuse the same bytes.
 `close()` seals admission, `dispose()` releases local ownership, `erase()`
 writes a permanent local tombstone. Never reuse a recording ID.
 
+To hand off the same recording, call `dispose()` before reopening it with the same binding and a valid grant. Disposal stops local attempts and leaves pending bytes for the next owner. A delayed receipt or abort from the retired instance cannot advance or delete the new queue. Share the signal when revocation must apply to both. Calling `erase()` explicitly still requests durable deletion, even after disposal.
+
 Keep action timestamps nondecreasing across segments. Equal times are valid. A reversed segment makes `seal()` return `false` without consuming an index or sequence number. Start a new recording ID if the clock restarts. The queue retains the latest event time after delivery. Older pending segments supply their own tail time. An older empty queue has no time to recover, so the next segment establishes the reference. A restored queue with inconsistent times reports `gap` and stops before sending.
 
 If a synchronous write revokes consent, the action journal and structure archive
