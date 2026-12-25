@@ -19,7 +19,9 @@ jobs:
     needs: verify
     if: github.event_name == 'push' && github.ref == 'refs/heads/codex/v3-integration' && contains(github.event.head_commit.message, '[joint]')
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The hosted Ubuntu mirror may take over 20 minutes to download
+    # dependencies. Budget setup separately and keep the full test limit.
+    timeout-minutes: 55
     permissions:
       contents: read
       actions: read
@@ -46,7 +48,9 @@ jobs:
           path: .release-candidate/aemeath
       - run: npm ci && npm ci --prefix scripts/browser --ignore-scripts
       - run: scripts/browser/node_modules/.bin/playwright install --with-deps chromium firefox webkit
+        timeout-minutes: 30
       - run: node scripts/browser/joint.mjs
+        timeout-minutes: 20
         env:
           HOSTED_RUNNER: ${{ runner.environment }}
       - uses: actions/upload-artifact@v4
