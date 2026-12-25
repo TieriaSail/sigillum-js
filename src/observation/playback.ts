@@ -1,3 +1,4 @@
+import { projectionJSON } from './projectionJSON';
 import { frameFailures, TimelinePlayer } from '../replay/TimelinePlayer';
 import { projectWebEvent } from '../webAccess';
 import type { EventWithTime } from '../types';
@@ -30,7 +31,7 @@ function parse(text: string) {
     const rec = decoded.recording as { sessionId?: string; events: EventWithTime[] };
     let missing = declared;
     if (version === 2) {
-      const key = JSON.stringify([source,h.recordingId,h.engineVersion,h.policyVersion,rec.sessionId,
+      const key = projectionJSON([source,h.recordingId,h.engineVersion,h.policyVersion,rec.sessionId,
         h.link?.scope,h.link?.identityEpoch,h.link?.runtimeId,h.link?.sessionId]);
       if (identity !== undefined && identity !== key) throw Error('Mixed recordings');
       identity = key;
@@ -78,8 +79,8 @@ function parse(text: string) {
 
 export function exportRecordingDiagnostics(text: string, allowed: boolean): string | undefined {
   if (allowed !== true) return;
-  try { return JSON.stringify(parse(text).summary); }
-  catch { return JSON.stringify({ sdk: 'sigillum', version: 1, state: 'invalid' }); }
+  try { return projectionJSON(parse(text).summary); }
+  catch { return projectionJSON({ sdk: 'sigillum', version: 1, state: 'invalid' }); }
 }
 
 /** Untrusted JSON goes only to an inert structure view, never to the legacy active player. */

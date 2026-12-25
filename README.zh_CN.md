@@ -489,6 +489,8 @@ export async function capture(storage: SegmentStorage, signal: AbortSignal, reco
 
 仅 Web 直接实例支持 webAccess。省略选项沿用旧行为，禁止读取 DOM 时传 `{ mode: 'off' }`。本地模式允许 rrweb 读取 DOM，只在内存保留受限尺寸和结构，关闭旧缓存和上传，不提供连续画面。导出与一次性持久化分别授权。两个实例共用同一个撤权信号，撤权会清理实例并尝试写入本地删除标记。检查 `archive.erase()` 的返回值，失败后重试。应用已取走的副本需自行清理。
 
+每次 `flush()` 都会重新校验队列。在本次调用中，仅复用原串、摘要、分片编号和起始序号均相同的校验结果。发送前和推进队列前都重新读取存储。超时或调用 `dispose()` 会结束本地等待，未确认的数据留待重试。网络请求由适配器自行取消。宿主库安装继承的 `toJSON` 后，动作队列、结构存档和录制索引仍保留原有 JSON 结构。
+
 动作段通过 ActionJournal 显式传 scope、identityEpoch、policyVersion、sessionId、唯一 recordingId、可选 link 和 signal、storage、sha256 以及 actions、persist、send 三项许可。sha256 对 UTF-8 原串计算小写十六进制摘要。`seal(() => events)` 仅投影允许的动作类型与时间。`flush(send)` 按作用域、代次、录制 ID、段号、摘要匹配 v1 持久回执。默认单次超时 30 秒，远端仍可能收到，重试复用原字节。`close()` 停止接收，`dispose()` 释放本地实例，`erase()` 写入删除标记。删除后不得重用录制 ID。
 
 同一录像跨段的动作时间允许相等，不能倒退。时间倒退时 `seal()` 返回 `false`，不占用段号或事件序号。计时器重启后请使用新的录像 ID。新队列保留最后一次动作时间，收到回执后仍可校验。旧队列有待发送段时从末段恢复时间，已清空的旧队列缺少历史时刻，以下一次写入为准。恢复时发现时间冲突将报告 `gap` 并停止发送。

@@ -512,6 +512,8 @@ Timed-out I/O may still complete remotely. Retries reuse the same bytes.
 `close()` seals admission, `dispose()` releases local ownership, `erase()`
 writes a permanent local tombstone. Never reuse a recording ID.
 
+Each `flush()` verifies the queued segments again. Within that call the journal reuses a check only for identical bytes, digest, index and starting sequence. Storage is reread before each send and before advancing. A timeout or `dispose()` releases the local wait and leaves unconfirmed data for retry. Your adapter still owns network cancellation. Action queues, structure archives and recording indexes keep their JSON layout even if another library adds an inherited `toJSON`.
+
 While an instance is active it remembers up to 32 pending digests. Replacing a known segment, extending a closed queue or moving the next segment behind the acknowledged sequence or time yields `gap`. Sending stops without rewriting the conflicting row. Recover the original row before retrying. A new instance can check only the history retained in storage.
 
 To hand off the same recording, call `dispose()` before reopening it with the same binding and a valid grant. Disposal stops local attempts and leaves pending bytes for the next owner. A delayed receipt or abort from the retired instance cannot advance or delete the new queue. Share the signal when revocation must apply to both. Calling `erase()` explicitly still requests durable deletion, even after disposal.

@@ -1,3 +1,4 @@
+import { projectionJSON } from './projectionJSON';
 import { counter, identifier, readRecordingLink, type RecordingLink } from './link';
 
 export interface RecordingAccess {
@@ -132,7 +133,7 @@ export function createRecordingIndex(access: RecordingAccess) {
       return active.span({ recordingId, start, startMs });
     },
     exportJSON() {
-      return current(true) ? JSON.stringify({ version: 1, kind: 'recordings', intervals, gaps: gaps + pending }) : undefined;
+      return current(true) ? projectionJSON({ version: 1, kind: 'recordings', intervals, gaps: gaps + pending }) : undefined;
     },
     dispose() { closed = true; rights = undefined; reset(); },
   };

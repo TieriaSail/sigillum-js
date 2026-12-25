@@ -133,3 +133,22 @@ assert.deepEqual(JSON.parse(ranges.exportJSON()).intervals,[]);
 disconnect();
 assert.equal(ranges.exportJSON(),undefined);
 ranges.dispose();
+
+// Hand off while the network is blocked. Only the next owner can acknowledge this row.
+// 网络请求尚未结束时交接。迟到回执不能推进新实例的队列。
+const handoff = { ...options, recordingId: 'rec2', signal: new AbortController().signal };
+const sender = new ActionJournal(handoff);
+assert.ok(sender.seal(() => [{ type: 'tap', timestamp: 10 }]));
+let complete;
+const inFlight = sender.flush(item => new Promise(resolve => {
+  complete = () => resolve({ ...item, version: 1, status: 'accepted', durable: true,
+    scope: handoff.scope, identityEpoch: handoff.identityEpoch, recordingId: handoff.recordingId });
+}));
+await Promise.resolve();
+sender.dispose();
+assert.equal(await inFlight, false);
+const successor = new ActionJournal(handoff);
+complete();
+await Promise.resolve();
+assert.equal(successor.diagnosticState(), 'queued');
+assert.ok(successor.erase());

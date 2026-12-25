@@ -1,4 +1,5 @@
-import { revocableWrite } from './revocableWrite';
+import { projectionJSON } from './projectionJSON';
+import { abortListener, revocableWrite } from './revocableWrite';
 import { actionTypes, maxActions } from './actions';
 import { SDK_VERSION } from '../version';
 import { counter, identifier, readRecordingLink, type RecordingLink } from './link';
@@ -41,6 +42,22 @@ type Queue = {
 };
 type Projected = { type: string; timestamp: number; data: Record<string, never> };
 type Loaded = { raw: string | null; queue: Queue; nextSeq: number };
+type Verified = {
+  bytes: string; sha256: string; firstSeq: number; count: number; start: number; end: number;
+};
+
+// A host may keep an unresolved promise or a cleared timer indefinitely.
+// Both retained callbacks must lose the closure that owns the journal.
+function once(settle: (value?: unknown) => void) {
+  let pending: typeof settle | undefined = settle;
+  function finish(value?: unknown) {
+    const callback = pending;
+    pending = undefined;
+    callback?.(value);
+  }
+  return { finish, cancel: () => finish() };
+}
+
 const deleted = '{"deleted":true}';
 const digest = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 
@@ -50,13 +67,14 @@ function advances(segments: number, events: number): boolean {
 
 // Never request the target, text, coordinates, input, query string or arbitrary data.
 function project(events: unknown, live: () => boolean): Projected[] | undefined {
-  if (!Array.isArray(events) || !events.length || events.length > maxActions) return;
+  if (!Array.isArray(events) || !live()) return;
+  const length = Object.getOwnPropertyDescriptor(events, 'length')?.value;
+  if (!counter(length) || !length || length > maxActions) return;
   const out: Projected[] = [];
-  const length = events.length;
   for (let i = 0; i < length; i++) {
     if (!live()) return;
     const e = Object.getOwnPropertyDescriptor(events, String(i))?.value;
-    if (!e || typeof e !== 'object') return;
+    if (!live() || !e || typeof e !== 'object') return;
     const type = Object.getOwnPropertyDescriptor(e, 'type')?.value;
     if (!actionTypes.has(type) || !live()) return;
     const timestamp = Object.getOwnPropertyDescriptor(e, 'timestamp')?.value;
@@ -79,7 +97,7 @@ export class ActionJournal {
   private readonly timeout: number;
   private readonly signal?: AbortSignal;
   private cursor?: Omit<Queue, 'binding' | 'pending'> & { hashes: string[] };
-  private readonly abort = () => { if (this.enabled) this.erase(); };
+  private readonly abort = abortListener(() => { if (this.enabled) this.erase(); });
 
   constructor(options: ActionJournalOptions) {
     const data = (key: keyof ActionJournalOptions) => Object.getOwnPropertyDescriptor(options, key)?.value;
@@ -98,14 +116,14 @@ export class ActionJournal {
     const signal = data('signal');
     this.enabled = permitted && validLink &&
       (!('signal' in options) || (typeof AbortSignal !== 'undefined' && signal instanceof AbortSignal && !signal.aborted));
-    this.key = this.enabled ? JSON.stringify(['sigillum-actions-v2', scope, identityEpoch, recordingId]) : '';
-    this.binding = this.enabled ? JSON.stringify([scope, identityEpoch, recordingId, policyVersion, sessionId, link]) : '';
+    this.key = this.enabled ? projectionJSON(['sigillum-actions-v2', scope, identityEpoch, recordingId]) : '';
+    this.binding = this.enabled ? projectionJSON([scope, identityEpoch, recordingId, policyVersion, sessionId, link]) : '';
     this.config = Object.freeze({ scope, identityEpoch, recordingId, policyVersion, sessionId, link, storage, sha256 });
     if (this.enabled && signal) {
       this.signal = signal;
       try {
-        signal.addEventListener('abort', this.abort, { once: true });
-        if (signal.aborted) this.abort();
+        signal.addEventListener('abort', this.abort.notify, { once: true });
+        if (signal.aborted) this.abort.notify();
       } catch { this.dispose(); }
     }
   }
@@ -130,15 +148,16 @@ export class ActionJournal {
   dispose(): void {
     if (!this.enabled) return;
     this.enabled = false;
+    this.abort.detach();
     this.cancel?.();
-    try { this.signal?.removeEventListener('abort', this.abort); } catch { /* stopped */ }
+    try { this.signal?.removeEventListener('abort', this.abort.notify); } catch { /* stopped */ }
   }
 
   private encode(events: Projected[], index: number, firstSeq: number, sdkVersion = SDK_VERSION): string {
     const { sessionId, recordingId, link, policyVersion } = this.config;
     const startTime = events[0].timestamp;
     const endTime = events[events.length - 1].timestamp;
-    return JSON.stringify({ sigillum: true, schemaVersion: 2, source: 'miniapp',
+    return projectionJSON({ sigillum: true, schemaVersion: 2, source: 'miniapp',
       engine: 'actions', engineVersion: '1', sdkVersion, exportedAt: endTime,
       recordingId, policyVersion, link, index, firstSeq, lastSeq: firstSeq + events.length - 1,
       integrity: 'complete', recording: { sessionId, startTime, endTime, duration: endTime - startTime, events } });
@@ -152,7 +171,7 @@ export class ActionJournal {
   }
 
   /** Validate restored bytes before use. A missing or corrupt prefix blocks all later sends. */
-  private load(): Loaded | undefined {
+  private load(verified?: Map<number, Verified>): Loaded | undefined {
     if (!this.live()) return;
     const raw = this.config.storage.read(this.key);
     if (raw === deleted) { this.dispose(); return; }
@@ -182,18 +201,29 @@ export class ActionJournal {
     for (let i = 0; i < queue.pending.length; i++) {
       const item = queue.pending[i];
       if (item.index !== i + queue.firstIndex || typeof item.bytes !== 'string' ||
-          item.bytes.length > 262144 || !digest(item.sha256) || this.config.sha256(item.bytes) !== item.sha256) return;
+          item.bytes.length > 262144 || !digest(item.sha256)) return;
       if (previous && item.index < previous.nextIndex &&
           item.sha256 !== previous.hashes[item.index - previous.firstIndex]) return;
-      const data = JSON.parse(item.bytes);
-      const events = project(data.recording?.events, () => this.live());
-      if (!events || readRecording(data).source !== 'miniapp' ||
-          this.encode(events, item.index, nextSeq, data.sdkVersion) !== item.bytes) return;
-      if (tail !== undefined && events[0].timestamp < tail) return;
+      // A flush rereads storage before and after every send. Only reuse the
+      // projection for exactly the same bytes at the same sequence position.
+      let segment = verified?.get(item.index);
+      if (segment) {
+        if (item.sha256 !== segment.sha256 || item.bytes !== segment.bytes || nextSeq !== segment.firstSeq) return;
+      } else {
+        if (this.config.sha256(item.bytes) !== item.sha256 || !this.live() || previous !== this.cursor) return;
+        const data = JSON.parse(item.bytes);
+        const events = project(data.recording?.events, () => this.live());
+        if (!events || readRecording(data).source !== 'miniapp' ||
+            this.encode(events, item.index, nextSeq, data.sdkVersion) !== item.bytes) return;
+        segment = { bytes: item.bytes, sha256: item.sha256, firstSeq: nextSeq, count: events.length,
+          start: events[0].timestamp, end: events[events.length - 1].timestamp };
+        if (verified && verified.size < 32) verified.set(item.index, segment);
+      }
+      if (tail !== undefined && segment.start < tail) return;
       if (previous?.lastTimestamp !== undefined && item.index >= previous.nextIndex &&
-          events[0].timestamp < previous.lastTimestamp) return;
-      tail = events[events.length - 1].timestamp;
-      nextSeq += events.length;
+          segment.start < previous.lastTimestamp) return;
+      tail = segment.end;
+      nextSeq += segment.count;
     }
     // A digest adapter can synchronously close or advance this instance.
     // Do not replace its newer checkpoint with the older read in progress.
@@ -211,7 +241,7 @@ export class ActionJournal {
   }
 
   private save({ raw, queue }: Loaded): boolean {
-    const next = JSON.stringify(queue);
+    const next = projectionJSON(queue);
     if (!this.live() || next.length > 1048576 ||
         !this.writes.write(() => this.config.storage.replace(this.key, raw, next) === true)) return false;
     this.remember(queue);
@@ -274,20 +304,19 @@ export class ActionJournal {
         if (timer === undefined) return;
         try { clearTimeout(timer); } catch { /* a retired timer cannot finish a later attempt */ }
       };
-      const finish = (value?: unknown) => {
-        if (this.cancel !== finish) return;
+      const { finish, cancel } = once(value => {
         this.cancel = undefined;
         resolve(value);
         clear();
-      };
+      });
       // Register first: the scheduler can expire or dispose this attempt before
       // returning its handle. In that case there is no request to dispatch.
-      this.cancel = finish;
+      this.cancel = cancel;
       try {
-        timer = setTimeout(() => finish(), this.timeout);
-        if (this.cancel !== finish) { clear(); return; }
+        timer = setTimeout(cancel, this.timeout);
+        if (this.cancel !== cancel) { clear(); return; }
         if (!this.live()) { finish(); return; }
-        Promise.resolve(send(segment)).then(finish, () => finish());
+        Promise.resolve(send(segment)).then(finish, cancel);
       } catch { finish(); }
     });
   }
@@ -296,24 +325,26 @@ export class ActionJournal {
     if (this.sending) return this.sending;
     this.sending = Promise.resolve().then(async () => {
       // Bound each pass even when the sender synchronously adds more work.
-      const initial = this.load();
+      const verified = new Map<number, Verified>();
+      const initial = this.load(verified);
       if (!initial) return false;
       for (let i = 0; i < initial.queue.pending.length; i++) {
         const { index, bytes, sha256 } = initial.queue.pending[i];
-        const current = this.load()?.queue.pending[0];
+        const current = this.load(verified)?.queue.pending[0];
         if (!current || current.index !== index || current.bytes !== bytes) return false;
         const ack = await this.attempt(send, Object.freeze({ index, bytes, sha256 }));
         if (!this.live() || !ack || typeof ack !== 'object' || Array.isArray(ack)) return false;
         // Match only data fields belonging to this wire receipt. Never evaluate
         // custom getters or accept inherited fields as a durable confirmation.
-        const field = (key: string): unknown => Object.getOwnPropertyDescriptor(ack, key)?.value;
+        const field = (key: string): unknown => this.live()
+          ? Object.getOwnPropertyDescriptor(ack, key)?.value : undefined;
         const { scope, identityEpoch, recordingId } = this.config;
         const status = field('status');
         if (field('version') !== 1 || field('scope') !== scope ||
             field('identityEpoch') !== identityEpoch || field('recordingId') !== recordingId ||
             field('index') !== index || field('sha256') !== sha256 || field('durable') !== true ||
             (status !== 'accepted' && status !== 'duplicate')) return false;
-        const state = this.load();
+        const state = this.load(verified);
         const head = state?.queue.pending[0];
         if (!state || !head || head.index !== index || head.bytes !== bytes) return false;
         state.queue.pending.shift();

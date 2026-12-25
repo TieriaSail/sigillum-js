@@ -32,6 +32,29 @@ function checkBoundaries(logging, replay, document, boundary) {
     expect(points.length === 1 && points[0].view === 3 && points[0].value === 4, 'visit recovery');
   } finally { diagnostics.stop(); }
 
+  // The first observer retires while the sibling continues with the same delivery.
+  const callbacks = new Set();
+  class Events {
+    static supportedEntryTypes = ['event'];
+    constructor(cb) { this.cb = cb; }
+    observe() { callbacks.add(this.cb); }
+    disconnect() { callbacks.delete(this.cb); }
+  }
+  const host = Object.assign(new EventTarget(), { PerformanceObserver:Events, performance:{ now:() => 0 } });
+  const start = () => logging.startWebDiagnostics({ ...boundary,mode:'local',performance:true },host);
+  const left = start(), right = start();
+  const events = Array.from({ length:200 }, (_, i) =>
+    ({ entryType:'event',startTime:1,interactionId:i + 1,duration:i + 1 }));
+  const deliver = batch => callbacks.forEach(cb => cb({ getEntries:() => batch }));
+  try {
+    deliver(events);
+    left.stop();
+    deliver([{ ...events[0],duration:Number.MAX_VALUE },...events]);
+    expect(!left.status().count && right.status().count === 128 && right.status().dropped === 272,
+      'independent diagnostics under load');
+  } finally { left.stop(); right.stop(); }
+  expect(!callbacks.size, 'observer cleanup');
+
   let bytes = null;
   const control = new AbortController();
   const storage = { read:() => bytes, replace(key,old,next) {
@@ -160,6 +183,19 @@ export function start(logging, replay, document) {
   expect(refresh.end('success'), 'complete the original action');
   expect(!link.feedback.mark('R1', slow.completion()) && !second.end(1000), 'repeat completion');
   const feedback = link.feedback.exportJSON(), recordings = link.recordings.exportJSON();
+  // A host library may be loaded between capture and export. Use a synchronous
+  // fixture and restore the original descriptor before returning to the page.
+  const previous = Object.getOwnPropertyDescriptor(Array.prototype, 'toJSON');
+  try {
+    Object.defineProperty(Array.prototype, 'toJSON', { configurable:true, value:() => 'host-array' });
+    expect(JSON.stringify([1]) === '"host-array"', 'host serializer installed');
+    expect(link.feedback.exportJSON() === feedback, 'feedback survives host serializer');
+    expect(link.recordings.exportJSON() === recordings, 'intervals survive host serializer');
+    expect(JSON.stringify([2]) === '"host-array"', 'host serializer preserved');
+  } finally {
+    if (previous) Object.defineProperty(Array.prototype, 'toJSON', previous);
+    else Reflect.deleteProperty(Array.prototype, 'toJSON');
+  }
   const lookup = id => replay.locateFeedback(id, feedback, recordings, { ...boundary,
     feedbackAllowed:feedbackGrant.allowed, recordingAllowed:recordingGrant.allowed });
   const a = lookup('R1'), b = lookup('R2');

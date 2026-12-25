@@ -29,3 +29,12 @@ export function revocableWrite(remove: () => boolean) {
   }
   return { write, erase };
 }
+
+// A retained abort listener must not retain a retired storage adapter.
+export function abortListener(onAbort: () => void) {
+  let action: (() => void) | undefined = onAbort;
+  return {
+    notify: () => action?.(),
+    detach() { action = undefined; },
+  };
+}

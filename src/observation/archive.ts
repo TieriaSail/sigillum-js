@@ -1,4 +1,5 @@
-import { revocableWrite } from './revocableWrite';
+import { projectionJSON } from './projectionJSON';
+import { abortListener, revocableWrite } from './revocableWrite';
 import { hasStructureTimeline, projectWebEvent } from '../webAccess';
 import type { EventWithTime } from '../types';
 import { counter, identifier } from './link';
@@ -60,11 +61,12 @@ export function createStructureArchive(options: StructureArchiveOptions) {
   let storage: SegmentStorage | undefined;
   const live = () => enabled && signal?.aborted === false;
   // A detached listener may still fire after another owner has reopened this key.
-  function onAbort() { if (enabled) erase(); }
+  const listener = abortListener(() => { if (enabled) erase(); });
   function dispose() {
     if (!enabled) return;
     enabled = false;
-    try { signal?.removeEventListener('abort', onAbort); } catch { /* already detached */ }
+    listener.detach();
+    try { signal?.removeEventListener('abort', listener.notify); } catch { /* already detached */ }
   }
   function matches(data: { key?: unknown; policy?: unknown }) {
     return data?.key === key && data.policy === policy;
@@ -90,12 +92,12 @@ export function createStructureArchive(options: StructureArchiveOptions) {
     if (field(options, 'persist') === true && identifier(scope) && counter(epoch) &&
         identifier(recordingId) && identifier(version) && typeof AbortSignal !== 'undefined' &&
         signal instanceof AbortSignal && !signal.aborted) {
-      key = JSON.stringify(['sigillum-structure-v1', scope, epoch, recordingId]);
+      key = projectionJSON(['sigillum-structure-v1', scope, epoch, recordingId]);
       policy = version;
       storage = field(options, 'storage');
       enabled = true;
-      signal.addEventListener('abort', onAbort, { once: true });
-      if (signal.aborted) onAbort();
+      signal.addEventListener('abort', listener.notify, { once: true });
+      if (signal.aborted) listener.notify();
     }
   } catch { dispose(); }
   return {
@@ -111,7 +113,7 @@ export function createStructureArchive(options: StructureArchiveOptions) {
         if (!live()) return false;
         const value = project(snapshot, live);
         if (!value) return false;
-        const bytes = JSON.stringify({ key, policy, value });
+        const bytes = projectionJSON({ key, policy, value });
         const port = storage;
         if (bytes.length > limit || !live() || !writes.write(() => port.replace(key, null, bytes) === true)) return false;
         occupied = true;
@@ -128,7 +130,7 @@ export function createStructureArchive(options: StructureArchiveOptions) {
         const data = JSON.parse(raw);
         if (!matches(data)) return;
         const value = project(data.value, live);
-        if (value && JSON.stringify({ key, policy, value }) === raw && live()) return value;
+        if (value && projectionJSON({ key, policy, value }) === raw && live()) return value;
       } catch { /* incomplete or incompatible data */ }
       return undefined;
     },
