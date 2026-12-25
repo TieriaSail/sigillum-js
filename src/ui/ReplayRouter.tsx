@@ -6,8 +6,8 @@
  */
 
 import React, { useMemo, useEffect, useRef } from 'react';
-import { detectRecordingSourceWithReason, isSigillumRecording } from '../core/types';
-import { readRecording } from '../observation/reader';
+import { detectRecordingSourceWithReason, type SigillumRecording } from '../core/types';
+import { recordingHeader, readEnvelope, readRecording } from '../observation/reader';
 import type { ReplayConfig, FieldMapping } from '../types';
 import type { ActionChainPlayerProps } from '../replay/ActionChainPlayer';
 
@@ -42,14 +42,19 @@ export interface ReplayRouterProps {
 // how to decode them. Web field mappings must never run on action recordings.
 function route(data: unknown, fieldMapping?: FieldMapping[]) {
   try {
-    if (data && typeof data === 'object' && ('sigillum' in data || 'schemaVersion' in data)) {
-      if (Object.getOwnPropertyDescriptor(data, 'schemaVersion')?.value === 1 && isSigillumRecording(data)) {
-        if (data.source === 'web' || data.source === 'miniapp') {
-          return { source: data.source, recording: data.recording, mapping: fieldMapping };
+    if (data && typeof data === 'object') {
+      const header = recordingHeader(data);
+      if (header) {
+        // Preserve opaque packed v1 payloads for the caller's unpacker.
+        const v1 = data as SigillumRecording;
+        if (header.schema?.value === 1 && v1.sigillum === true && 'recording' in data) {
+          const source = v1.source;
+          if (source === 'web' || source === 'miniapp') {
+            return { source, recording: v1.recording, mapping: fieldMapping };
+          }
         }
+        return readEnvelope(data, header);
       }
-      // Explicit newer or malformed headers must never fall back to v1 inference.
-      return readRecording(data);
     }
     const legacy = detectRecordingSourceWithReason(data);
     if (legacy.source) return { ...legacy, recording: data, mapping: fieldMapping };

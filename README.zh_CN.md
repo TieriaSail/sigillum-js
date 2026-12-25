@@ -459,7 +459,7 @@ v2.0 为小程序环境（rrweb 无法工作）提供语义化用户行为追踪
 
 `sigillum-js/observation` 可独立使用。`readRecording(value, mapping?)` 读取兼容的历史数据和 v1、v2 信封。先检查 source 和 reason。`readLegacyChunks(rows)` 只读导入单个已获授权、从起点连续的 Web 缓存会话，不扫描或删除缓存。严格读取器拒绝未知引擎、缺段和有歧义的数字事件。
 
-请传入解码后的普通数据对象。v2 分片的事件数必须等于 `lastSeq - firstSeq + 1`。显式版本不受支持时，即使外层带有旧版 events 数组，也会停止解析。反馈定位要求录制数据本身包含页面 ID，只有反馈文件中的 `recordingId` 才能指定录像。
+请传入解码后的普通数据对象。v2 分片的事件数必须等于 `lastSeq - firstSeq + 1`。显式版本不受支持时，即使外层带有旧版 events 数组，也会停止解析。`ReplayRouter` 同样遵守这条规则。反馈定位要求录制数据本身包含页面 ID，只有反馈文件中的 `recordingId` 才能指定录像。
 
 在 3.x 源码根目录安装依赖后运行 `npm run example:observation`。它会构建本库并执行 `examples/observation.mjs`，只用本地模拟数据。`npm run verify` 还会从打包文件读取两种语言的示例，分别按 ESM 和 CommonJS 编译并执行。
 

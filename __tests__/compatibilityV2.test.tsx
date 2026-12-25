@@ -50,3 +50,26 @@ it('does not downgrade unknown versions or incomplete v2 envelopes to old format
   expect(actions).not.toHaveBeenCalled();
   expect(web).not.toHaveBeenCalled();
 });
+
+it('does not route a hidden explicit version as a legacy action array', () => {
+  const data = new Proxy({ ...legacy, schemaVersion: 99, ...action }, { has: () => false });
+  const unknown = vi.fn();
+  const ui = render(<ReplayRouter data={data} onUnknownFormat={unknown} />);
+  expect(ui.getByText(/Unable to detect/)).toBeDefined();
+  expect(unknown).toHaveBeenCalledTimes(1);
+  expect(actions).not.toHaveBeenCalled();
+});
+
+it('pins the first explicit version across format detection and playback', () => {
+  let reads = 0;
+  const data = new Proxy({ ...legacy, schemaVersion: 99, source: 'miniapp', recording: action }, {
+    getOwnPropertyDescriptor(target, key) {
+      if (key === 'schemaVersion' && reads++ > 0) return { configurable: true, value: 1 };
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+  });
+  const ui = render(<ReplayRouter data={data} />);
+  expect(ui.getByText(/Unable to detect/)).toBeDefined();
+  expect(reads).toBe(1);
+  expect(actions).not.toHaveBeenCalled();
+});

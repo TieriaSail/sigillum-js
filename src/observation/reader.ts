@@ -45,26 +45,38 @@ export function readForProjection(data: unknown): RecordingRead {
   return decodeRecording(data, undefined, true);
 }
 
+// Shared with ReplayRouter so probing v1 cannot consume a different version
+// from the strict reader. Neither helper is part of the package exports.
+interface Header { schema?: PropertyDescriptor; marker?: PropertyDescriptor }
+export function recordingHeader(data: object): Header | undefined {
+  const schema = Object.getOwnPropertyDescriptor(data, 'schemaVersion');
+  const marker = Object.getOwnPropertyDescriptor(data, 'sigillum');
+  return schema || marker || 'sigillum' in data || 'schemaVersion' in data ? { schema, marker } : undefined;
+}
+
 function decodeRecording(data: unknown, mapping: FieldMapping[] | undefined, project: boolean): RecordingRead {
   try {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return fail('Invalid recording');
-    const schema = Object.getOwnPropertyDescriptor(data, 'schemaVersion');
-    const marker = Object.getOwnPropertyDescriptor(data, 'sigillum');
-    if (!schema && !marker && !('sigillum' in data) && !('schemaVersion' in data)) {
-      return readHistorical(data, mapping);
-    }
-    if (!schema || !('value' in schema)) return fail('Unreadable recording');
-    if (!marker || !('value' in marker)) return fail('Invalid recording header');
-    const version = schema.value;
-    if (marker.value !== true || (version !== 1 && version !== 2)) return fail('Unsupported recording version');
-    const source = field(data, 'source');
-    if (source !== 'web' && source !== 'miniapp') return fail('Invalid recording source');
-    if (!identifier(field(data, 'sdkVersion')) || !counter(field(data, 'exportedAt')))
-      return fail('Invalid recording header');
-    const payload = field(data, 'recording');
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return fail('Invalid recording payload');
-    return version === 2 ? readSegment(data, source, payload, project) : readHistorical(payload, mapping, source);
+    const header = recordingHeader(data);
+    return header ? readEnvelope(data, header, mapping, project) : readHistorical(data, mapping);
   } catch { return fail('Unreadable recording'); }
+}
+
+export function readEnvelope(data: object, header: Header,
+  mapping?: FieldMapping[], project = false): RecordingRead {
+  if (Array.isArray(data)) return fail('Invalid recording');
+  const { schema, marker } = header;
+  if (!schema || !('value' in schema)) return fail('Unreadable recording');
+  if (!marker || !('value' in marker)) return fail('Invalid recording header');
+  const version = schema.value;
+  if (marker.value !== true || (version !== 1 && version !== 2)) return fail('Unsupported recording version');
+  const source = field(data, 'source');
+  if (source !== 'web' && source !== 'miniapp') return fail('Invalid recording source');
+  if (!identifier(field(data, 'sdkVersion')) || !counter(field(data, 'exportedAt')))
+    return fail('Invalid recording header');
+  const payload = field(data, 'recording');
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return fail('Invalid recording payload');
+  return version === 2 ? readSegment(data, source, payload, project) : readHistorical(payload, mapping, source);
 }
 
 // Field aliases and first-generation action names belong only to historical inputs.

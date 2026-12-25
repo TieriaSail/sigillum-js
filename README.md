@@ -466,7 +466,7 @@ The strict reader rejects unknown engines, ambiguous numeric streams and gaps.
 
 Pass decoded data with its own fields. A v2 segment must contain exactly
 `lastSeq - firstSeq + 1` events. An explicit unsupported version stops routing,
-even when the input also has a legacy events array. The feedback index needs a
+even when the input also has a legacy events array. This also applies to `ReplayRouter`. The feedback index needs a
 view from the recording itself. Only an explicit `recordingId` in the feedback
 file selects a recording by ID.
 
