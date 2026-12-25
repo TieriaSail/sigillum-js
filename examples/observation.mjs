@@ -123,5 +123,13 @@ assert.ok(another.end(200));
 const uncertain = locate();
 assert.equal(uncertain.state,'approximate');
 assert.ok(!('seekMs' in uncertain));
+// Stale callbacks do not close a replacement reader.
+// 连接被替换后，旧回调不能关闭新连接。
+const stale = ranges.begin('rec1', 200);
+const disconnect = ranges.connect(snapshot);
 detach();
+assert.equal(stale.end(300),false);
+assert.deepEqual(JSON.parse(ranges.exportJSON()).intervals,[]);
+disconnect();
 assert.equal(ranges.exportJSON(),undefined);
+ranges.dispose();

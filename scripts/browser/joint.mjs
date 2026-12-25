@@ -20,9 +20,9 @@ const digest = file => createHash('sha256').update(readFileSync(file)).digest('h
 const aemeath = JSON.parse(readFileSync(join(partner,'manifest.json'),'utf8'));
 assert.deepEqual(aemeath, {
   schemaVersion:1, name:'aemeath-js', version:'3.0.0-beta.1', workspaceClean:true,
-  commit:'bfc57356ccac60f570439d412c72211d616352dc',
+  commit:'a32938ffaa5682c5e471587c3760c48ddc2a48b2',
   lockHash:'15e8c9be787df50a87d05b7498f750337cb3d7a7dfed90eab56c50774634c61d',
-  archiveHash:'30e064b636a1040f83945b8647fbf0e1fa82d463757117fdd787eef3ca4c5cb5',
+  archiveHash:'1a7865ec47c1dde9a378aa08280bc4b108dbd3fa0f5f816870276e0c41b10182',
 });
 assert.equal(digest(packed), aemeath.archiveHash);
 const dir = join(output,'joint');
@@ -68,6 +68,19 @@ async function host(page, order) {
     const { start } = await import('/scripts/browser/joint-host.mjs');
     const { feedback, recordings, detach } = start(logging,replay,document);
     window.detach = detach;
+    // A real second frame must notice revocation even if event delivery was stopped.
+    const box = document.createElement('div');
+    const controller = new AbortController();
+    controller.signal.addEventListener('abort', e => e.stopImmediatePropagation(), { capture:true });
+    const player = replay.createSafeReplay(box,JSON.stringify({ events:[0,60000].map(timestamp =>
+      ({ type:2,timestamp,data:{ node:{ type:0,id:1,childNodes:[] } } })) }),controller.signal);
+    try {
+      player.play();
+      controller.abort();
+      if (!box.childElementCount) throw Error('Expected a pending projection before the next frame');
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      if (box.childElementCount || !player.status().disposed) throw Error('Stale projection after frame');
+    } finally { player.destroy(); }
     return { feedback, recordings };
   },order);
   const fixture = sample('late');

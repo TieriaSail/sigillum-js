@@ -71,11 +71,55 @@ function checkBoundaries(logging, replay, document, boundary) {
   expect(!root.childElementCount && !reopened.read() && player.status().disposed, 'release reopened player');
 }
 
+// A missed start between visits must invalidate a previously unique jump.
+function checkMissingVisit(logging, replay, boundary) {
+  let time = 0;
+  const session = new logging.ObservationSession({ ...boundary, grant:{ mode:'local',policyVersion:'p1' },
+    monotonic:() => time, wall:() => 1000 + time });
+  const grant = { allowed:() => true, allowExport:() => true };
+  const recording = replay.createRecordingIndex(grant);
+  const index = logging.createFeedbackIndex(session,grant);
+  try {
+    const view = session.startView('first');
+    index.attach(recording);
+    let allowed = true, reads = 0;
+    const probe = logging.createFeedbackIndex({ snapshot() { reads++; return session.snapshot(); } },
+      { ...grant, allowed:() => allowed });
+    const origin = new Proxy(session.snapshot(), { getOwnPropertyDescriptor(target, key) {
+      if (key === 'version') allowed = false;
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    } });
+    try {
+      expect(!probe.mark('interrupted',origin) && reads === 0, 'no borrowed read after withdrawal');
+    } finally { probe.dispose(); }
+    const span = recording.begin('same',0);
+    time = 20;
+    expect(index.mark('open'), 'mark between anchors');
+    time = 50;
+    expect(span.end(50), 'close known interval');
+    const find = () => replay.locateFeedback('open',index.exportJSON(),recording.exportJSON(),{
+      ...boundary,feedbackAllowed:grant.allowed,recordingAllowed:grant.allowed });
+    expect(find().state === 'unique', 'good interval before missing visit');
+    view.end();
+    expect(!recording.begin('same',0), 'no active view');
+    session.startView('second');
+    const hit = find();
+    expect(hit.state === 'approximate' && !('seekMs' in hit), 'no precise jump after missing visit');
+    let releases = 0;
+    const stale = index.attach({ version:1,connect() {
+      session.pause();
+      return () => releases++;
+    } });
+    expect(!stale && releases === 1, 'release interrupted connection');
+  } finally { index.dispose(); recording.dispose(); session.destroy(); }
+}
+
 // Both modules are optional in the application. Import order is controlled by the caller.
 export function start(logging, replay, document) {
   let time = 0, serial = 0, permitted = true;
   const boundary = { scope:'demo', identityEpoch:1, policyVersion:'p1' };
   checkBoundaries(logging,replay,document,boundary);
+  checkMissingVisit(logging,replay,boundary);
   let duringId;
   const session = new logging.ObservationSession({ ...boundary, id:() => {
       const run = duringId;

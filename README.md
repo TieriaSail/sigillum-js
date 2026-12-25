@@ -570,6 +570,8 @@ detach();
 index.dispose();
 ```
 
+If a valid range cannot start between views or during a nested read, the current connection counts a gap. Use the candidates without seeking automatically. A replacement connection starts with an empty index. A late end or detach cannot affect it. Call `dispose()` when retiring the index. In `createSafeReplay`, a non-finite frame time stops playback. An exception in a later animation frame retires only the failed view and propagates the original error.
+
 Supply trusted `scope`, `identityEpoch`, `policyVersion`, `feedbackAllowed()` and `recordingAllowed(id)` via `access` independently of imported data. Up to 128 intervals store identifiers and timestamps only. Dispose and clear previous copies on withdrawal or identity change. Export before detaching. Replacing a connection clears its ranges.
 
 Use synchronous, side-effect-free permission checks. A lookup can call them more than once. If any match loses permission during validation, the entire result is forbidden, including overlapping candidates. Check authorization again before opening a recording.

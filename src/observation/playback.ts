@@ -1,4 +1,4 @@
-import { TimelinePlayer } from '../replay/TimelinePlayer';
+import { frameFailures, TimelinePlayer } from '../replay/TimelinePlayer';
 import { projectWebEvent } from '../webAccess';
 import type { EventWithTime } from '../types';
 import { maxActions } from './actions';
@@ -108,6 +108,8 @@ export function createSafeReplay(container: HTMLElement, text: string, signal: A
   function render(time: number) {
     const currentView = live();
     if (!currentView) return;
+    // NaN never reaches the end of a timeline and would queue frames forever.
+    if (!Number.isFinite(time)) { destroy(); return; }
     const { stage, status } = currentView;
     if (shown >= 0 && points[shown].timestamp > start + time) {
       shown = -1;
@@ -155,6 +157,7 @@ export function createSafeReplay(container: HTMLElement, text: string, signal: A
     if (!view) return;
     const { root, stage, status, signal, player } = view;
     view = undefined;
+    frameFailures.delete(player);
     active = undefined;
     points.length = 0;
     // A host hook failing during teardown must not leave the projection visible.
@@ -163,6 +166,8 @@ export function createSafeReplay(container: HTMLElement, text: string, signal: A
     try { stage.replaceChildren(); status.textContent = ''; } catch { /* detach the whole view below */ }
     unmount(root);
   }
+  // Later animation frames run outside the synchronous command guard.
+  frameFailures.set(player, destroy);
   try {
     signal.addEventListener('abort', destroy, { once: true });
     if (!live()) return;

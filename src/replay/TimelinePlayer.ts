@@ -17,6 +17,10 @@ export interface TimelinePlayerOptions {
   onProgress?: (currentTime: number, totalDuration: number) => void;
 }
 
+// Internal to the optional projection. A standalone timeline has no owner
+// to notify and still propagates the application's original callback error.
+export const frameFailures = new WeakMap<TimelinePlayer, () => void>();
+
 export class TimelinePlayer {
   private events: TrackEvent[];
   private speed: number;
@@ -153,7 +157,11 @@ export class TimelinePlayer {
     this.rafId = requestAnimationFrame(() => {
       if (generation !== this.generation) return;
       this.rafId = null;
-      this.tick(generation);
+      try { this.tick(generation); }
+      catch (error) {
+        if (generation === this.generation) frameFailures.get(this)?.();
+        throw error;
+      }
     });
   }
 
