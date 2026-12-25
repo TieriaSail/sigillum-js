@@ -1,6 +1,10 @@
 # 微信模板编译隔离实验
 
-仅使用可信合成工程。工具没有接入录制和播放运行时，模板、告警、表达式和产物均留在本地。`coverage=static-only` 仅代表静态编译未给出告警，无法证明真实设备的画面还原能力。`gap` 表示编译器已报告边界，禁止把缺失内容当作空白页面。
+[引擎维护与升级流程](maintenance.md) · [完整录制和回放示例](../../examples/wechat/README.md)
+
+## 仅编译模板
+
+仅使用可信合成工程。单独运行 compile.mjs 时不接入录制和播放运行时，模板、告警、表达式和产物均留在本地。`coverage=static-only` 仅代表静态编译未给出告警，无法证明真实设备的画面还原能力。`gap` 表示编译器已报告边界，禁止把缺失内容当作空白页面。
 
 在新临时目录执行 `npm pack @arms/miniapp-replay@0.1.0 --ignore-scripts --registry=https://registry.npmjs.org`。回到本库后执行以下命令，最后一个参数须为尚不存在的目录。
 

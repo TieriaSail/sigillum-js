@@ -1,3 +1,4 @@
+import { compatibility } from '../history/compatibility.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -96,6 +97,7 @@ export async function verify(archive, root, dir) {
   assert.equal(seen.find((e) => e.type === 2).data.checkpoint.reason, 'count');
   raw.destroy();
   await exercisePlayer(folder, events);
+  await compatibility(folder, events);
   await loop(folder);
   await lifetimes(folder);
   await hostContracts(folder);

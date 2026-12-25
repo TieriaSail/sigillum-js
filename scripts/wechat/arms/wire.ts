@@ -7,6 +7,11 @@ export function check(condition: unknown): asserts condition {
 export const valid = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
 export const id = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(v);
 
+// File versions belong to Sigillum, independently of the upstream npm version.
+export type Version = 1 | 2;
+export const format = (v: unknown): v is Version => v === 1 || v === 2;
+export const offset = (v: unknown): v is number => valid(v) && v <= 1000000;
+
 export type Node =
   { type: 'text'; text: '***' } | { type: 'element'; tag: string; attrs: object; children: Node[] };
 type Patch =
@@ -16,10 +21,14 @@ type Patch =
 type Checkpoint = { id: string; reason: 'count' | 'interval' | 'bytes'; baseEventCount: number };
 export type Event = { timestamp: number } & (
   | { type: 4; data: { route: 'index'; viewEnd?: true } }
-  | { type: 2; data: { route: 'index'; initialData: object; dom: Node[]; checkpoint?: Checkpoint } }
+  | {
+      type: 2;
+      data: { route: 'index'; initialData: object; dom: Node[]; scrollTop?: number; checkpoint?: Checkpoint };
+    }
   | {
       type: 3;
       data:
+        | { source: 1; pageRoute: 'index'; scrollTop: number }
         | { source: 9; pageRoute: 'index'; patches: Patch[] }
         | {
             source: 3;
@@ -63,8 +72,13 @@ function node(value: any, budget: { left: number }, depth: number): Node {
     children: value.children.map((n: unknown) => node(n, budget, depth + 1)),
   };
 }
-export function project(input: any, timestamp: number): Event {
-  check(valid(timestamp));
+export function pageScroll(timestamp: number, top: number): Event {
+  check(valid(timestamp) && offset(top));
+  return { timestamp, type: 3, data: { source: 1, pageRoute: 'index', scrollTop: top } };
+}
+
+export function project(input: any, timestamp: number, version: Version = 1): Event {
+  check(valid(timestamp) && format(version));
   const d = input.data,
     budget = { left: 512 };
   switch (input.type) {
@@ -81,6 +95,11 @@ export function project(input: any, timestamp: number): Event {
         initialData: {},
         dom: d.dom.map((n: unknown) => node(n, budget, 1)),
       };
+      if (version === 2) {
+        const top = d.scrollTop;
+        check(offset(top));
+        data.scrollTop = top;
+      } else check(d.scrollTop === undefined);
       if (d.checkpoint !== undefined) {
         const { id, reason, baseEventCount } = d.checkpoint;
         check(
@@ -93,6 +112,10 @@ export function project(input: any, timestamp: number): Event {
       return { timestamp, type: 2, data };
     }
     case 3: {
+      if (d.source === 1) {
+        check(version === 2);
+        return pageScroll(timestamp, d.scrollTop);
+      }
       if (d.source === 3) {
         check(d.type === 'tap' || d.type === 'longpress');
         return {
@@ -172,15 +195,20 @@ export function reduce(tree: Node[] | undefined, e: Event) {
   }
   return tree;
 }
-export function snapshot(tree: Node[], timestamp: number): Event {
-  return { timestamp, type: 2, data: { route: 'index', initialData: {}, dom: tree } };
+export function snapshot(tree: Node[], timestamp: number, scrollTop?: number): Extract<Event, { type: 2 }> {
+  check(scrollTop === undefined || offset(scrollTop));
+  return {
+    timestamp,
+    type: 2,
+    data: { route: 'index', initialData: {}, dom: tree, ...(scrollTop === undefined ? {} : { scrollTop }) },
+  };
 }
-export type File = { version: 1; recordingId: string; index: number; events: Event[] };
+export type File = { version: Version; recordingId: string; index: number; events: Event[] };
 export function decode(file: string, recordingId: string): File {
   check(typeof file === 'string' && file.length <= 2097152 && id(recordingId));
   const raw = JSON.parse(file);
   check(
-    raw.version === 1 &&
+    format(raw.version) &&
       raw.recordingId === recordingId &&
       valid(raw.index) &&
       Array.isArray(raw.events) &&
@@ -191,7 +219,7 @@ export function decode(file: string, recordingId: string): File {
   let tree: Node[] | undefined,
     last = 0;
   for (const value of raw.events) {
-    const e = project(value, value.timestamp);
+    const e = project(value, value.timestamp, raw.version);
     check(e.timestamp >= last);
     last = e.timestamp;
     if (!events.length) check(e.type === 4 && !e.data.viewEnd);
@@ -200,7 +228,7 @@ export function decode(file: string, recordingId: string): File {
     tree = reduce(tree, e);
     events.push(e);
   }
-  const clean: File = { version: 1, recordingId, index: raw.index, events };
+  const clean: File = { version: raw.version, recordingId, index: raw.index, events };
   // Accept only the exact canonical profile. The player never gets the source object.
   check(json(clean) === file);
   return clean;

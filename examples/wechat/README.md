@@ -13,6 +13,7 @@ archive="$work/arms-miniapp-replay-0.1.0.tgz"
 node scripts/wechat/check.mjs "$archive"
 node scripts/wechat/arms/prepare.mjs "$archive" examples/wechat/fixture examples/wechat/policy.json "$work/build"
 node examples/wechat/replay.mjs "$work/build"
+node examples/wechat/scroll.mjs "$work/build" > "$work/scroll.json"
 ```
 
 [fixture/index.wxml](fixture/index.wxml) 是一个编译输入。[policy.json](policy.json) 单独授权页面、顶层布尔字段和可读取长度的数组。更换页面、模板或许可清单后重新构建并复核 manifest.json。产物中 miniapp 只供微信端使用，browser 只供回放端使用。不要上传模板、构建清单或原始数据。上游版本、文件摘要和 P01 固定时间补丁见[编译说明](../../scripts/wechat/README.md)。
@@ -78,8 +79,35 @@ grant.abort()
 
 原版 Replayer 负责时间轴、检查点和跳转。隔离渲染器只在禁脚本 iframe 中用固定的本地标签和样式展现结构。回放不要求模板文件。未做真机验收或生产开销承诺。
 
+## 5. 可选的页面滚动
+
+默认保持录像格式 v1。需要记录页面纵向滚动时，录制和队列同时选择录像格式 v2，另行取得滚动许可。这是文件版本，与 SDK 的 2.x 和 3.x 版本无关。见[可执行样例](scroll.mjs)和[引擎维护说明](../../scripts/wechat/maintenance.md)。
+
+```js
+const queue = createSegments({
+  ...binding, storage, sha256, version: 2,
+  permitted: () => grants.visual && grants.scroll && grants.persist,
+})
+const stop = record({
+  templateMap, version: 2, emit: queue.emit,
+  permitted: () => grants.visual,
+  scrollPermitted: () => grants.scroll,
+})
+// 在页面就绪后初始化。在业务更新完成后显式调用 stop.update。
+stop.ready(() => page.data)
+function onPageScroll(event) {
+  stop.scroll(() => event.scrollTop)
+}
+```
+
+在已有页面回调中转发滚动数值，保留原有业务逻辑。只采集授权时主动提供的页面纵向偏移。沿用 ARMS 的页面滚动 source 1，未处理 scroll-view 的内部滚动 source 8。相邻重复位置合并，回弹负值按 0 处理，取整后上限为 1000000 像素。无效读数会终止当前段。位置可能反映阅读进度，应按敏感数据管理。许可失效时立即执行前文的撤权清理。
+
+v2 首帧、检查点与重新封段时保存位置。createPlayer 能读取两种格式。player.status().scrollTop 表示目标偏移，实际滚动范围受遮蔽后内容高度限制。切勿把 v2 发送到仅支持 v1 的查看器，禁止仅修改版本号来转换文件。
+
 ## English integration notes
 
 Build the fixture with the commands above. Keep the generated miniapp and browser directories separate. The former uses a private instance of the pinned recorder and a reviewed local map. The latter uses the original Replayer for seek and playback with a scriptless renderer. Each file carries its own masked baseline and structural patches.
 
 Use one recording per page and grant. Call observe only for a known writable own method with synchronous data updates. Otherwise explicitly forward a lazy full state with ready and update on a fresh instance. Never mix both modes. The queue stores sealed parts only. Use one writer, resend identical bytes after lost responses and advance only after matching durable receipts. On withdrawal stop capture, erase local storage, destroy playback and discard all exported copies. Device validation is pending.
+
+The default file format remains v1. Opt into file version 2 on both recorder and queue only after deploying a dual-version reader. Require scrollPermitted, include scroll consent in storage authorization, and forward only the lazy page scroll offset. The viewer restores that target at checkpoints and on segment recovery. Component scrolling and pixel-level fidelity are outside this profile.

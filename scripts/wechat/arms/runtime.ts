@@ -1,14 +1,26 @@
 import { forwarding, replace } from '../recorder';
-import { check, json, project, reduce, snapshot, valid, type Event, type Node } from './wire';
+import {
+  check,
+  json,
+  project,
+  pageScroll,
+  offset,
+  format,
+  type Version,
+  reduce,
+  snapshot,
+  valid,
+  type Event,
+  type Node,
+} from './wire';
 export { createSegments } from './segments';
 
-type Plan = { flags: string[]; listLengths: string[]; map: object };
-type Engine = {
-  record(options: object): () => void;
-  page(definition: object): Record<string, Function>;
-  addCustomEvent(tag: string): void;
-};
+import { armsCapture } from './adapter';
+import type { Action, CaptureEngine, Plan, Values } from '../engine';
+
 type Options = {
+  version?: Version;
+  scrollPermitted?: () => boolean;
   templateMap: Plan;
   permitted: () => boolean;
   actions?: () => boolean;
@@ -18,8 +30,8 @@ type Options = {
   checkpointMaxIntervalMs?: number;
   checkpointMaxBytes?: number;
 };
-type Values = Record<string, boolean | object[]>;
-type Pending = { time: number; values: Values } | { time: number; action: 'tap' | 'longpress' | 'mark' };
+type Pending =
+  { time: number; top: number } | { time: number; values: Values } | { time: number; action: Action };
 
 function capture(plan: Plan, read: () => unknown, live: () => boolean) {
   check(live());
@@ -44,15 +56,21 @@ function capture(plan: Plan, read: () => unknown, live: () => boolean) {
 }
 
 // The generated entry passes a build-reviewed map, never a map from a recording.
-export function bind(factory: () => Engine, templateMap: Plan) {
+export function bind(factory: Parameters<typeof armsCapture>[0], templateMap: Plan) {
+  return createRecorder(armsCapture(factory), templateMap);
+}
+
+export function createRecorder(factory: CaptureEngine, templateMap: Plan) {
   const plan: Plan = JSON.parse(json(templateMap));
   return function record(options: Options) {
     check(options.templateMap === templateMap && typeof options.emit === 'function');
+    const { version = 1 } = options;
+    check(format(version));
     const count = options.checkpointMaxMutations ?? 1000,
       interval = options.checkpointMaxIntervalMs ?? 300000;
     const bytes = options.checkpointMaxBytes ?? 1048576;
     check([count, interval, bytes].every((n) => valid(n) && n > 0));
-    return start(factory, plan, options, count, interval, bytes);
+    return start(factory, plan, options, count, interval, bytes, version);
   };
 }
 
@@ -91,18 +109,21 @@ function listen(page: object, expected: Function, after: () => void, fail: () =>
 }
 
 function start(
-  factory: () => Engine,
+  factory: CaptureEngine,
   plan: Plan,
   owner: Options | undefined,
   count: number,
   interval: number,
   bytes: number,
+  version: Version,
 ) {
   let state: 'idle' | 'loading' | 'ready' | 'closed' | 'gap' = 'idle';
   let detach: (() => void) | undefined;
-  let engine: Engine | undefined, release: (() => void) | undefined;
-  let page: { route: string; data: Values; setData: (p: Values, cb?: () => void) => void } | undefined;
-  let def: Record<string, Function> | undefined, tree: Node[] | undefined;
+  let engine: ReturnType<CaptureEngine> | undefined;
+  let current: Values | undefined, tree: Node[] | undefined;
+  // Only the first baseline may arrive asynchronously. Later outputs must
+  // belong to the active operation so that timestamps and permissions match.
+  let operation: 'update' | 'hide' | Action | undefined;
   let busy = false,
     time = 0,
     last = 0,
@@ -110,6 +131,7 @@ function start(
     updates = 0,
     weight = 0,
     total = 0;
+  let top = version === 2 ? 0 : undefined;
   const pending: Pending[] = [];
   function end(next: 'closed' | 'gap') {
     if (!owner) return;
@@ -118,16 +140,19 @@ function start(
     pending.length = 0;
     detach?.();
     detach = undefined;
-    const close = release;
-    release = engine = page = def = tree = undefined;
+    const session = engine;
+    engine = current = tree = undefined;
     try {
-      close?.();
+      session?.close();
     } catch {
       /* local engine already detached */
     }
   }
   function live() {
-    if (owner && owner.permitted() === true && owner) return true;
+    if (owner && owner.permitted() === true && owner) {
+      if (version === 1) return true;
+      if (owner.scrollPermitted?.() === true && owner && owner.permitted() === true && owner) return true;
+    }
     end('closed');
     return false;
   }
@@ -160,8 +185,10 @@ function start(
     const copy = JSON.parse(output);
     const sink = owner.emit;
     check(live() && owner);
-    if ((e.type === 5 || (e.type === 3 && e.data.source === 3)) && owner.actions?.() !== true) return;
-    check(owner);
+    if (e.type === 5 || (e.type === 3 && e.data.source === 3)) {
+      const allowed = owner.actions?.() === true;
+      if (!live() || !allowed) return;
+    }
     tree = reduce(tree, e);
     weight += output.length;
     total++;
@@ -174,22 +201,36 @@ function start(
   }
   function apply(job: Pending) {
     time = job.time;
-    check(live() && page && def && tree);
-    if ('values' in job) {
+    check(live() && engine && current && tree);
+    if ('top' in job) {
+      if (job.top === top) return;
+      top = job.top;
+      send(pageScroll(time, top));
+    } else if ('values' in job) {
       const delta: Values = Object.create(null);
       for (const key of Object.keys(job.values)) {
         const next = job.values[key],
-          prev = page.data[key];
+          prev = current[key];
         if (Array.isArray(next) ? !Array.isArray(prev) || prev.length !== next.length : prev !== next)
           delta[key] = next;
       }
       if (!Object.keys(delta).length) return;
-      page.setData(delta);
+      Object.assign(current, delta);
+      operation = 'update';
+      try {
+        engine.update(delta);
+      } finally {
+        operation = undefined;
+      }
       updates++;
     } else {
       if (owner?.actions?.() !== true || !live()) return;
-      if (job.action === 'mark') engine!.addCustomEvent('mark');
-      else def.interact.call(page, { type: job.action, timeStamp: time, target: {}, currentTarget: {} });
+      operation = job.action;
+      try {
+        engine!.action(job.action, time);
+      } finally {
+        operation = undefined;
+      }
     }
     const reason =
       updates >= count
@@ -200,8 +241,8 @@ function start(
             ? 'interval'
             : undefined;
     if (reason && tree && live()) {
-      const e = snapshot(tree, time);
-      if (e.type === 2) e.data.checkpoint = { id: 'c' + total, reason, baseEventCount: total };
+      const e = snapshot(tree, time, top);
+      e.data.checkpoint = { id: 'c' + total, reason, baseEventCount: total };
       send(e);
     }
   }
@@ -213,24 +254,44 @@ function start(
       pending.push(job);
     }
   }
-  function receive(e: any) {
+  function receive(value: unknown) {
     if (!owner) return;
-    // The pinned engine resolves the baseline in a microtask. Synchronous
-    // updates can otherwise arrive before the DOM that their paths refer to.
-    if (e.type === 2) {
-      guard(() => {
-        check(state === 'loading');
-        send(project(e, time));
+    const deliver = () => {
+      check(engine && live());
+      const e = project(value, time);
+      if (state === 'loading') {
+        if (total === 0) {
+          check(e.type === 4 && !e.data.viewEnd);
+          send(e);
+          return;
+        }
+        check(total === 1 && e.type === 2 && !e.data.checkpoint);
+        send(snapshot(e.data.dom, time, top));
         if (!owner) return;
         state = 'ready';
         while (pending.length && owner) apply(pending.shift()!);
+        return;
+      }
+      check(state === 'ready' && operation);
+      if (e.type === 3 && e.data.source === 9) check(operation === 'update');
+      else {
+        if (e.type === 5) check(operation === 'mark');
+        else if (e.type === 3 && e.data.source === 3) check(operation === e.data.type);
+        else check(e.type === 4 && e.data.viewEnd && operation === 'hide');
+        operation = undefined;
+      }
+      send(e);
+    };
+    // A backend can deliver the baseline inside start() or in a microtask.
+    if (!busy) {
+      guard(() => {
+        check(state === 'loading');
+        deliver();
       });
       return;
     }
     try {
-      // Raw mutations carry field names. Only the DOM channel leaves the engine.
-      if (e.type === 3 && e.data.source === 0) return;
-      send(project(e, time));
+      deliver();
     } catch {
       end('gap');
     }
@@ -249,30 +310,14 @@ function start(
       time = clock();
       const data = capture(plan, read, live);
       state = 'loading';
-      engine = factory();
-      // Emit checkpoints after whole updates, never halfway through a patch.
-      const max = Number.MAX_SAFE_INTEGER;
-      release = engine.record({
-        templateMap: JSON.parse(json(plan.map)),
-        emit: receive,
-        maskInput: true,
-        styleEnabled: false,
-        checkpointMaxMutations: max,
-        checkpointMaxIntervalMs: max,
-        checkpointMaxBytes: max,
-      });
-      def = engine.page({ interact() {} });
-      page = {
-        route: 'index',
-        data,
-        setData(p: Values, done?: () => void) {
-          Object.assign(this.data, p);
-          done?.();
-        },
-      };
-      def.onLoad.call(page);
-      def.onShow.call(page);
-      if (owner) def!.onReady.call(page);
+      current = Object.assign(Object.create(null), data);
+      const session = factory(JSON.parse(json(plan.map)), receive);
+      if (!owner) {
+        session.close();
+        return;
+      }
+      engine = session;
+      if (live()) session.start(data);
     });
   }
   function action(type: 'tap' | 'longpress' | 'mark') {
@@ -295,16 +340,33 @@ function start(
         ),
       );
     },
-    update: (read: () => unknown) =>
-      guard(() => queue({ time: clock(), values: capture(plan, read, live) })),
+    update: (read: () => unknown) => guard(() => queue({ time: clock(), values: capture(plan, read, live) })),
+    // Page scroll only. Never read the event, component ID, target or dataset.
+    scroll: (read: () => number) =>
+      version === 2 &&
+      guard(() => {
+        const time = clock();
+        if (!live()) return;
+        const raw = read();
+        check(Number.isFinite(raw));
+        const top = Math.max(0, Math.round(raw));
+        check(offset(top));
+        if (live()) queue({ time, top });
+      }),
     action: (type: 'tap' | 'longpress') => action(type),
     addCustomEvent: (tag: 'mark') => action(tag),
     hide: () => {
       guard(() => {
         check(state === 'ready');
         time = clock();
-        def!.onHide.call(page);
-        end('closed');
+        operation = 'hide';
+        try {
+          engine!.hide();
+          check(!operation);
+          end('closed');
+        } finally {
+          operation = undefined;
+        }
       });
     },
   });

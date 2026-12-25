@@ -1,3 +1,4 @@
+import { verifyReview } from './history/check.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,6 +9,7 @@ import { verify } from './arms/verify.mjs';
 import { compile } from './compile.mjs';
 
 const archive = resolve(process.argv[2]);
+verifyReview(archive);
 const dir = mkdtempSync(join(tmpdir(), 'wechat-fixture-'));
 try {
   const template = join(dir, 'index.wxml');

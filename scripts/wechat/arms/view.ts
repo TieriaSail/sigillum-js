@@ -1,19 +1,7 @@
 import { decode, reduce, type Event, type Node } from './wire';
 
-type Controls = {
-  seek(ms: number): void;
-  play(): void;
-  pause(): void;
-  setSpeed(n: number): void;
-  destroy(): void;
-};
-type Backend = new (
-  events: Event[],
-  options: {
-    onEvent(e: Event | { type: '__RESET__' }): void;
-    onTimeUpdate(ms: number, duration: number): void;
-  },
-) => Controls;
+import { armsClock } from './adapter';
+import type { Clock, Controls } from '../engine';
 
 const css = `
   body { margin:0; font:14px system-ui; color:#20384a; background:#f6f8fb }
@@ -40,14 +28,24 @@ function render(doc: Document, node: Node): ChildNode {
 }
 
 export function mount(
-  Replayer: Backend,
+  Replayer: Parameters<typeof armsClock>[0],
+  container: HTMLElement,
+  file: string,
+  recordingId: string,
+  signal: AbortSignal,
+) {
+  return mountClock(armsClock(Replayer), container, file, recordingId, signal);
+}
+
+export function mountClock(
+  clock: Clock,
   container: HTMLElement,
   file: string,
   recordingId: string,
   signal: AbortSignal,
 ) {
   if (!signal || signal.aborted !== false) return;
-  const { events } = decode(file, recordingId);
+  const { version, events } = decode(file, recordingId);
   const frame = container.ownerDocument.createElement('iframe');
   frame.title = 'WeChat · masked structure';
   frame.setAttribute('sandbox', 'allow-same-origin');
@@ -66,7 +64,7 @@ export function mount(
     const output = doc.createElement('output'),
       root = doc.createElement('main');
     doc.body.append(output, root);
-    return attach(Replayer, events, { output, root, frame, signal });
+    return attach(clock, events, { output, root, frame, signal }, version === 2);
   } catch (error) {
     try {
       frame.remove();
@@ -78,10 +76,12 @@ export function mount(
 }
 
 type Mount = { output: HTMLElement; root: HTMLElement; frame: HTMLIFrameElement; signal: AbortSignal };
-function attach(Replayer: Backend, events: Event[], view: Mount | undefined) {
+function attach(clock: Clock, events: Event[], view: Mount | undefined, scrollable: boolean) {
   let player: Controls | undefined;
   let tree: Node[] | undefined, rendered: Node[] | undefined;
-  let position = 0,
+  let top = 0,
+    applied = -1,
+    position = 0,
     label = '';
   function destroy() {
     if (!view) return;
@@ -89,7 +89,7 @@ function attach(Replayer: Backend, events: Event[], view: Mount | undefined) {
     view = undefined;
     tree = rendered = undefined;
     label = '';
-    position = 0;
+    position = top = 0;
     const p = player;
     player = undefined;
     try {
@@ -141,30 +141,47 @@ function attach(Replayer: Backend, events: Event[], view: Mount | undefined) {
   try {
     view!.signal.addEventListener('abort', destroy, { once: true });
     if (!live()) return;
-    player = new Replayer(events, {
-      onEvent: (e) =>
+    const opened = clock(events, {
+      reset: () =>
         invoke(() => {
-          if (e.type === '__RESET__') {
-            tree = undefined;
-            label = '';
-            return;
-          }
+          tree = undefined;
+          top = 0;
+          applied = -1;
+          label = '';
+        }),
+      event: (e) =>
+        invoke(() => {
           tree = reduce(tree, e);
+          if (e.type === 4) top = 0;
+          if (e.type === 2) top = e.data.scrollTop ?? 0;
+          if (e.type === 3 && e.data.source === 1) top = e.data.scrollTop;
           label = e.type === 5 ? 'mark' : e.type === 3 && e.data.source === 3 ? e.data.type : '';
         }),
-      onTimeUpdate: (ms, duration) =>
+      progress: (ms, duration) =>
         invoke(({ output, root }) => {
           position = Math.min(ms, duration);
           if (rendered !== tree) {
             root.replaceChildren(...(tree ?? []).map((n) => render(root.ownerDocument, n)));
             rendered = tree;
+            applied = -1;
           }
           root.hidden = !tree;
+          if (scrollable && applied !== top) {
+            const doc = root.ownerDocument;
+            (doc.scrollingElement ?? doc.documentElement).scrollTop = top;
+            applied = top;
+          }
           output.textContent = [Math.floor(position) + ' ms', tree ? 'structure' : 'view ended', label]
             .filter(Boolean)
             .join(' · ');
         }),
     });
+    // A constructor can synchronously abort before the clock is assigned.
+    if (!live()) {
+      opened.destroy();
+      return;
+    }
+    player = opened;
     player.seek(0);
     if (!live()) return;
   } catch (error) {
@@ -179,7 +196,7 @@ function attach(Replayer: Backend, events: Event[], view: Mount | undefined) {
         if (Number.isFinite(ms)) player!.seek(ms);
       }),
     setSpeed: (n: number) => invoke(() => player!.setSpeed(n)),
-    status: () => ({ disposed: !live(), position, visible: !!tree, label }),
+    status: () => ({ disposed: !live(), position, scrollTop: top, visible: !!tree, label }),
     destroy,
   };
 }

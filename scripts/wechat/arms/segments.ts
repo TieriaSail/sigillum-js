@@ -1,5 +1,18 @@
 import { revocableWrite } from '../../../src/observation/revocableWrite';
-import { check, decode, id, json, project, reduce, snapshot, valid, type Event, type Node } from './wire';
+import {
+  check,
+  decode,
+  format,
+  type Version,
+  id,
+  json,
+  project,
+  reduce,
+  snapshot,
+  valid,
+  type Event,
+  type Node,
+} from './wire';
 
 type Segment = { index: number; bytes: string; sha256: string };
 type Queue = { key: string; next: number; pending: Segment[] };
@@ -14,6 +27,7 @@ type Ack = {
   status: 'accepted' | 'duplicate';
 };
 type Options = {
+  version?: Version;
   scope: string;
   identityEpoch: number;
   policyVersion: string;
@@ -34,6 +48,7 @@ const limit = 262144;
 // One grant and one recording per key. A reopened queue may only drain.
 export function createSegments(options: Options) {
   const {
+    version = 1,
     scope,
     identityEpoch,
     policyVersion,
@@ -45,7 +60,8 @@ export function createSegments(options: Options) {
     intervalMs = 10000,
   } = options;
   check(
-    id(scope) &&
+    format(version) &&
+      id(scope) &&
       valid(identityEpoch) &&
       id(policyVersion) &&
       id(recordingId) &&
@@ -63,6 +79,7 @@ export function createSegments(options: Options) {
     busy = false,
     state: 'new' | 'baseline' | 'recording' | 'drain' | 'gap' = 'new';
   let tree: Node[] | undefined;
+  let top: number | undefined;
   let batch: Event[] = [],
     size = 0,
     last = 0;
@@ -131,7 +148,7 @@ export function createSegments(options: Options) {
     if (!batch.length) return true;
     check(batch.length >= 2 && state !== 'baseline' && state !== 'gap');
     const index = queue.next;
-    const bytes = json({ version: 1, recordingId, index, events: batch });
+    const bytes = json({ version, recordingId, index, events: batch });
     check(bytes.length <= limit && queue.pending.length < 32);
     const item = { index, bytes, sha256: digest(bytes) };
     save({ key, next: index + 1, pending: [...queue.pending, item] });
@@ -146,7 +163,7 @@ export function createSegments(options: Options) {
   function emit(event: Event) {
     return (
       run(() => {
-        const e = project(event, event.timestamp);
+        const e = project(event, event.timestamp, version);
         check(e.timestamp >= last);
         last = e.timestamp;
         if (state === 'new') {
@@ -164,9 +181,11 @@ export function createSegments(options: Options) {
             flush();
           if (!batch.length) {
             add({ timestamp: last, type: 4, data: { route: 'index' } });
-            if (e.type !== 2) add(snapshot(tree, last));
+            if (e.type !== 2) add(snapshot(tree, last, top));
           }
         }
+        if (e.type === 2) top = e.data.scrollTop;
+        if (e.type === 3 && e.data.source === 1) top = e.data.scrollTop;
         tree = reduce(tree, e);
         add(e);
         if (e.type === 4 && e.data.viewEnd) state = 'drain';
@@ -198,9 +217,10 @@ export function createSegments(options: Options) {
         index === q.next - q.pending.length + i &&
           typeof bytes === 'string' &&
           bytes.length <= limit &&
-          digest(bytes) === sha256 &&
-          decode(bytes, recordingId).index === index,
+          digest(bytes) === sha256,
       );
+      const file = decode(bytes, recordingId);
+      check(file.version === version && file.index === index);
       return { index, bytes, sha256 };
     });
     const recovered = { key, next: q.next, pending };

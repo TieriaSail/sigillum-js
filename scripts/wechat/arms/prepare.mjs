@@ -204,7 +204,16 @@ export const createPlayer = (container, file, id, signal) => mount(Replayer, con
     );
     writeFileSync(
       join(output, 'manifest.json'),
-      JSON.stringify({ version: 1, report, hashes }, null, 2) + '\n',
+      JSON.stringify(
+        {
+          version: 1,
+          engine: { adapter: 'arms', api: 1, reads: [1, 2], writes: [1, 2], defaultVersion: 1 },
+          report,
+          hashes,
+        },
+        null,
+        2,
+      ) + '\n',
     );
   } finally {
     rmSync(temp, { recursive: true, force: true });

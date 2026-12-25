@@ -8,6 +8,8 @@ import { pathToFileURL } from 'node:url';
 import { archive, engines, output, verify } from '../candidate.mjs';
 import { buildViewer } from '../../examples/offline/build.mjs';
 import { prepare } from '../wechat/arms/prepare.mjs';
+import { historicalFile } from '../wechat/history/check.mjs';
+import { scrollSample } from '../../examples/wechat/scroll.mjs';
 import { capture } from '../wechat/arms/verify.mjs';
 import { sample } from '../../examples/offline/samples.mjs';
 
@@ -58,6 +60,41 @@ for (const name of ['index','view','upstream']) {
 writeFileSync(join(dir,'wechat-sample.json'),replayFile);
 writeFileSync(join(dir,'wechat-build.json'),readFileSync(join(wechat,'manifest.json')));
 
+const legacy = historicalFile();
+assert.equal(replayFile,legacy);
+const scroll = await scrollSample(wechat);
+writeFileSync(join(dir,'wechat-scroll.json'),scroll);
+
+async function verifyWechatHistory(page,engine) {
+  await page.goto(origin+'/');
+  const observed = await page.evaluate(async ({legacy,scroll}) => {
+    const {createPlayer} = await import('/wechat/index.mjs');
+    const root = document.querySelector('main');
+    const grant = new AbortController();
+    const a = createPlayer(root,legacy,'demo',grant.signal);
+    const b = createPlayer(root,scroll,'scroll',grant.signal);
+    const [oldFrame,frame] = root.children;
+    const trace = [];
+    for (const ms of [0,10,20,30,40,50,30,20,10,0]) {
+      a.seek(ms);
+      b.seek(ms);
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      trace.push([ms,oldFrame.contentWindow.scrollY,frame.contentWindow.scrollY,b.status().scrollTop,
+        frame.contentDocument.querySelectorAll('[data-kind="image"]').length,window.scrollY]);
+      if (a.status().visible !== (ms!==50) || b.status().visible !== (ms!==50))
+        throw Error('Unexpected history state at '+ms);
+    }
+    grant.abort();
+    if (root.childElementCount) throw Error('Retained versioned frame');
+    return trace;
+  },{legacy,scroll});
+  writeFileSync(join(dir,engine+'-scroll.json'),JSON.stringify(observed));
+  assert.deepEqual(observed,[0,10,20,30,40,50,30,20,10,0].map(ms=>{
+    const top=[0,96,96,192,0,0][ms/10];
+    return [ms,0,top,top,[8,8,9,9,9,0][ms/10],0];
+  }));
+}
+
 async function verifyWechat(page) {
   await page.goto(origin+'/');
   await page.evaluate(async file=>{
@@ -95,7 +132,7 @@ async function verifyWechat(page) {
 const { default: playwright } = await import('playwright');
 const origin = 'https://example.invalid';
 const pageHTML = '<!doctype html><button>Refresh</button><main></main>';
-const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay'];
+const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history'];
 
 async function host(page, order) {
   await page.goto(origin + '/');
@@ -216,6 +253,7 @@ for (const engine of engines) {
       try {
         if (test === 'offline-viewer') await offline(page,engine,files);
         else if (test === 'wechat-replay') await verifyWechat(page);
+        else if (test === 'wechat-history') await verifyWechatHistory(page,engine);
         else files = await host(page,test);
         assert.deepEqual(errors,[]);
         passed.push(test);
