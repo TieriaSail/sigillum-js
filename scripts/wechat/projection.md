@@ -52,3 +52,18 @@ Use one reviewed template per isolated run. The compiler selection verifies the 
 若 Page 或 Component 从原型继承生命周期方法，实验保留传入的定义并标记缺口。请使用自有的生命周期方法和可写的自有 setData 进行实验。若 onLoad 或 attached 同步抛错，录制器清理这次挂载的包装，标记缺口，并把同一个异常交还给宿主。
 
 Inherited lifecycle methods keep their original registration and produce a gap. Use own lifecycle methods and a writable own setData in the lab. If onLoad or attached throws synchronously, the recorder retires that installation, reports a gap and rethrows the same exception.
+
+### 退出和重装 · Teardown and remount
+
+同时最多跟踪 64 个页面与组件实例。超出容量的实例沿用原方法，该段记录缺口。卸载后可重新注册实例，从完整首帧开始。停止时只恢复仍归本次安装持有的方法。宿主保留的旧包装仅转发原调用，不再录制。退出时显式停止，清空宿主保留的帧，并销毁对应的播放器。
+
+```ts
+function withdraw() {
+  consent.visual = false
+  recorder?.stop()
+  player?.destroy()
+  frames.length = 0
+}
+```
+
+A single installation tracks up to 64 live instances. An overflow produces a gap and leaves the method untouched. Retained wrappers forward to the original method after teardown. Never use a previously exported copy after withdrawal.

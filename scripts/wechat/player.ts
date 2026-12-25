@@ -1,4 +1,4 @@
-import { TimelinePlayer } from '../../src/replay/TimelinePlayer';
+import { TimelinePlayer, frameFailures } from '../../src/replay/TimelinePlayer';
 
 const components = ['view','canvas','map','video','camera','swiper','web-view'] as const;
 type TemplateNode = { id: number; parentId?: number; component?: typeof components[number] };
@@ -10,9 +10,13 @@ type Step = { timestamp: number; seq: number; reason: Reason;
 const valid = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
 function topology(template: Plan | undefined, hash: unknown) {
   const nodes = new Map<number,TemplateNode>();
-  if (!template || typeof hash !== 'string' || !hash || hash !== template.templateHash ||
-      !Array.isArray(template.nodes) || !template.nodes.length || template.nodes.length > 32) return nodes;
-  for (const { id, parentId, component = 'view' } of template.nodes) {
+  if (!template || typeof hash !== 'string' || !hash || hash !== template.templateHash) return nodes;
+  const list = template.nodes;
+  if (!Array.isArray(list)) return nodes;
+  const count = Object.getOwnPropertyDescriptor(list, 'length')?.value;
+  if (!valid(count) || !count || count > 32) return nodes;
+  for (let i = 0; i < count; i++) {
+    const { id, parentId, component = 'view' } = Object.getOwnPropertyDescriptor(list, String(i))?.value;
     if (!valid(id) || nodes.has(id) || !components.includes(component) ||
         (parentId !== undefined && !nodes.has(parentId))) throw Error('Invalid reviewed template');
     nodes.set(id, { id, parentId, component });
@@ -24,7 +28,7 @@ function topology(template: Plan | undefined, hash: unknown) {
 function decode(file: string, recordingId: string, template?: Plan) {
   if (typeof file !== 'string' || file.length > 2097152) throw Error('File limit');
   const raw = JSON.parse(file);
-  if (raw?.version !== 1 || !/^[A-Za-z0-9_.:-]{1,128}$/.test(recordingId) ||
+  if (raw?.version !== 1 || typeof recordingId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(recordingId) ||
       raw.recordingId !== recordingId || !Array.isArray(raw.frames) ||
       !raw.frames.length || raw.frames.length > 4096) throw Error('Invalid visual file');
   const nodes = topology(template,raw.templateHash);
@@ -84,6 +88,7 @@ export function createVisualPlayer(container: HTMLElement, file: string, recordi
   frame.title = 'WeChat · offline structure';
   frame.referrerPolicy = 'no-referrer';
   try {
+    if (signal.aborted !== false) return;
     container.append(frame);
     return mountFrame(frame, steps, nodes, signal);
   } catch (error) {
@@ -93,10 +98,8 @@ export function createVisualPlayer(container: HTMLElement, file: string, recordi
 }
 
 function removeFrame(frame: HTMLIFrameElement) {
-  try { frame.remove(); }
-  catch {
-    try { frame.parentNode?.removeChild(frame); } catch { /* disconnected host */ }
-  }
+  try { frame.remove(); } catch { /* fall back below */ }
+  try { frame.parentNode?.removeChild(frame); } catch { /* disconnected host */ }
 }
 
 function mountFrame(frame: HTMLIFrameElement, steps: Step[], nodes: TemplateNode[], signal: AbortSignal) {
@@ -120,11 +123,14 @@ function mountFrame(frame: HTMLIFrameElement, steps: Step[], nodes: TemplateNode
     byId.set(node.id,el);
     return el;
   });
-  let disposed = false;
+
   let selected: Step | undefined;
   let position = 0;
   function show(ms: number) {
-    if (disposed) return;
+    const current = live();
+    if (!current) return;
+    if (!Number.isFinite(ms)) { destroy(); return; }
+    const { stage, blocks, output } = current;
     position = ms;
     let low = 0, high = steps.length;
     while (low < high) {
@@ -136,33 +142,55 @@ function mountFrame(frame: HTMLIFrameElement, steps: Step[], nodes: TemplateNode
     selected = step;
     stage.hidden = !step?.visible;
     blocks.forEach((node,index) => { node.hidden = step?.visible?.[index] !== true; });
+    if (!live()) return;
     output.textContent = [Math.floor(ms)+' ms',step?.reason ?? 'missing-baseline',step?.action].filter(Boolean).join(' · ');
   }
   const player = new TimelinePlayer({ events:[0,steps[steps.length - 1].timestamp].map(timestamp =>
     ({ type:'custom',timestamp,data:{} })), onProgress:show });
+  // Keep the document, timeline and permission in a detachable binding.
+  // An earlier listener can stop propagation of the abort event.
+  const mounted = { signal, player, frame, stage, blocks, output };
+  let view: typeof mounted | undefined = mounted;
+  function live() {
+    if (!view) return;
+    try { if (view.signal.aborted === false) return view; }
+    catch { /* permission can no longer be checked */ }
+    destroy();
+    return undefined;
+  }
   function destroy() {
-    if (disposed) return;
-    disposed = true;
-    try { signal.removeEventListener('abort',destroy); } catch { /* listener is inert */ }
-    try { player.destroy(); } catch { /* a missing frame scheduler must not retain the document */ }
+    if (!view) return;
+    const { signal, player, frame, stage, output } = view;
+    view = undefined;
+    frameFailures.delete(player);
     steps.length = 0;
     selected = undefined;
     position = 0;
+    try { signal.removeEventListener('abort',destroy); } catch { /* listener is inert */ }
+    try { player.destroy(); } catch { /* the scheduler may have gone away */ }
     try { stage.replaceChildren(); output.textContent = ''; } catch { /* discard the document below */ }
     removeFrame(frame);
   }
+  frameFailures.set(player, destroy);
   try {
     signal.addEventListener('abort',destroy,{ once:true });
-    if (disposed || signal.aborted !== false) { destroy(); return; }
+    if (!live()) return;
   } catch { destroy(); return; }
-  try { show(0); }
+  try { show(0); if (!live()) return; }
   catch (error) { destroy(); throw error; }
+
+  function control(apply: (timeline: TimelinePlayer) => void) {
+    const current = live();
+    if (!current) return;
+    try { apply(current.player); }
+    catch (error) { destroy(); throw error; }
+  }
   return {
-    play() { if (!disposed) player.play(); },
-    pause() { if (!disposed) { player.pause(); show(player.getCurrentTime()); } },
-    seek(ms: number) { if (!disposed && Number.isFinite(ms)) player.seekTo(ms); },
-    speed(rate: number) { if (!disposed) player.setSpeed(rate); },
-    status: () => ({ disposed, position, seq:selected?.seq, reason:selected?.reason, action:selected?.action }),
+    play() { control(t => t.play()); },
+    pause() { control(t => { t.pause(); show(t.getCurrentTime()); }); },
+    seek(ms: number) { control(t => { if (Number.isFinite(ms)) t.seekTo(ms); }); },
+    speed(rate: number) { control(t => t.setSpeed(rate)); },
+    status: () => ({ disposed:!live(), position, seq:selected?.seq, reason:selected?.reason, action:selected?.action }),
     destroy,
   };
 }

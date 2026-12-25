@@ -32,6 +32,38 @@ try {
   const dynamic = run('dynamic');
   assert.equal(dynamic.coverage, 'gap');
   assert.ok(dynamic.warnings.length);
+  // A successful compile does not imply that the isolated boolean
+  // renderer can represent the result. Exercise both gates on the same input.
+  const flags = Array.from({ length:33 }, (_,i) => 'f'+i);
+  const open = flag => '<view wx:if="{{'+flag+'}}">';
+  const nested = count => flags.slice(0,count).map(open).join('')+'</view>'.repeat(count);
+  const cases = [
+    ['depth', nested(32), 32],
+    ['width', flags.slice(0,32).map(f => open(f)+'</view>').join(''), 32],
+    ['repeated', open('f0')+open('f0')+'</view></view>', 2],
+    ['limit', nested(33)], ['path', open('profile.visible')+'</view>'],
+    ['expression', open('f0 && f1')+'</view>'], ['alternative',nested(1)+'<view wx:else/>'],
+    ['loop','<view wx:for="{{items}}" wx:if="{{f0}}"></view>'],
+    ['hidden','<view wx:if="{{f0}}" hidden="{{f1}}"></view>'],
+    ['style','<view wx:if="{{f0}}" style="display:none"></view>'],
+    ['reserved',open('constructor')+'</view>'],
+    ['dynamic-template','<template name="t">'+nested(1)+'</template><template is="{{name}}"/>'],
+    ...['demo','slot','canvas','map','video','camera','swiper','web-view','image'].map(tag =>
+      [tag,open('f0')+'<'+tag+'/></view>']),
+  ];
+  for (const [name,source,size] of cases) {
+    writeFileSync(template, source);
+    const report = run(name);
+    const bytes = readFileSync(join(dir,name,'template-map.json'));
+    const select = () => selectTemplate(bytes,report,'index',flags);
+    if (size) {
+      const selected = select();
+      assert.equal(selected.nodes.length,size,name);
+      assert.deepEqual(selected.nodes.map(n => n.parentId),
+        selected.nodes.map((_,i) => name === 'width' || i===0 ? undefined : i-1));
+    } else assert.throws(select, /Unsupported template|Template mismatch/, name);
+    console.log(name,report.coverage,size ? 'selected '+size : 'declined');
+  }
   assert.throws(() => compile(template, dir, join(dir, 'bad')), /Unexpected upstream archive/);
   console.log(JSON.stringify({ first, dynamic }, null, 2));
 } finally { rmSync(dir, { recursive: true, force: true }); }

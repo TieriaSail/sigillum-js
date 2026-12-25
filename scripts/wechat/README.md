@@ -12,3 +12,13 @@ node scripts/wechat/compile.mjs /tmp/example/arms-miniapp-replay-0.1.0.tgz ./tru
 输入归档的 URL、SHA-512、SHA-256、逐文件摘要和 npm 声明的 gitHead 均在 [上游清单](upstream.lock.json)。尚未验证对应源码仓库。先检查归档，再在独立临时目录中解压和比对全部文件。只调用 compiler。输出保留 Alibaba Cloud 的 MIT 许可和第三方声明。不得发布模板原文或把编译器放入动作入口。
 
 P01 用固定纪元替换编译器唯一一处生成时间。原版在不同时间编译同一工程时 pages 的短哈希不变，完整产物的字节不同。修订后 `generatedAt` 是占位值，不能当作采集或构建时间。摘要覆盖修订后的编译器和完整模板文件。换版必须重新审核来源、权利声明、精确匹配点和输出差异。上游可以固定时间且重复构建逐字节一致后删除 P01。
+
+## 从编译到回放 · From compilation to replay
+
+编译通过后仍需按[许可清单选择节点](projection.md)。隔离实验接受至多 32 个有简单布尔条件的 view，支持同一字段控制多个节点。动态模板、循环、样式控制、嵌套字段、自定义组件和原生组件都不能直接成为已审核的可见性计划。选择失败时保留缺口，不能把未识别的页面显示为已还原。运行时的 Component 生命周期测试仅验证实例隔离。
+
+Run the archive check above for template boundaries. Then run the following tests for projected state, independent lifecycles and [offline playback](player.md). They use synthetic hosts. They do not measure WeChat device performance or visual pixel fidelity.
+
+```sh
+npm test -- wechatProjection wechatLifecycle wechatRoundtrip visualRecorder visualPlayer
+```

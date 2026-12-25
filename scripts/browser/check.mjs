@@ -23,11 +23,12 @@ await build({
 });
 const peers = readFileSync(join(output, 'host/peers.js'));
 // Source-only WeChat lab. Keep this separate from the immutable SDK under test.
-await build({ config:false,entry:['scripts/wechat/player.ts'],outDir:join(output,'visual-lab'),
+await build({ config:false,entry:['scripts/wechat/player.ts','scripts/wechat/recorder.ts'],outDir:join(output,'visual-lab'),
   silent:true, platform:'browser',format:['esm'],splitting:false });
 const lab = readFileSync(join(output,'visual-lab/player.js'));
 const observation = execFileSync('tar', ['-xOzf', archive, 'package/dist/observation.js']);
 const modules = new Map([
+  ['/visual-recorder.js', readFileSync(join(output,'visual-lab/recorder.js'))],
   ['/observation.js', observation], ['/visual-lab.js', lab],
   ['/replay.js', replay], ['/sdk.js', sdk], ['/rrweb.js', rrweb], ['/ui.js', ui], ['/peers.js', peers],
 ]);
@@ -204,6 +205,41 @@ try {
           right.play();
           labConsent.abort();
           if (box.childElementCount) throw Error('Visual lab retained an iframe');
+          {
+            const { installVisualRecorder } = await import('/visual-recorder.js');
+            const host = { Page: d => d, Component: d => d };
+            const expected = { ...host };
+            const template = { templateHash:'pair', coverage:'static-only',
+              nodes:[{id:0,flag:'active'},{id:1,parentId:0,flag:'visible'}] };
+            const frames = [];
+            const recorder = installVisualRecorder(host, { expected, permitted:() => true,
+              templateHash:'pair', template:() => template, emit:f => frames.push({...f,atMs:f.seq}) });
+            const native = (patch, done) => done();
+            const page = { data:{active:true,visible:false}, setData:native };
+            const definition = host.Page({});
+            definition.onLoad.call(page);
+            if (page.setData === native) throw Error('Missing page hook');
+            for (let i=1;i<=128;i++) {
+              if (page.setData({visible:i%2===1, text:'OMITTED'}, () => i) !== i)
+                throw Error('Lost callback result');
+            }
+            definition.onUnload.call(page);
+            recorder.stop();
+            const file = JSON.stringify({version:1,recordingId:'r',templateHash:'pair',frames});
+            if (frames.length !== 129 || file.includes('OMITTED') || page.setData !== native ||
+                host.Page !== expected.Page || host.Component !== expected.Component) throw Error('Invalid capture');
+            const grant = new AbortController();
+            grant.signal.addEventListener('abort', event => event.stopImmediatePropagation());
+            const mounted = createVisualPlayer(box,file,'r',template,grant.signal);
+            const child = box.firstElementChild.contentDocument.querySelector('fieldset fieldset');
+            for (let i=128;i>=0;i--) {
+              mounted.seek(i);
+              if (mounted.status().seq !== i || child.hidden !== (i%2===0)) throw Error('Visual frame '+i);
+            }
+            grant.abort();
+            mounted.seek(0);
+            if (box.childElementCount || !mounted.status().disposed) throw Error('Lost revocation');
+          }
           const failure = Error('visual mount interrupted');
           const insert = box.append.bind(box);
           box.append = (...nodes) => { insert(...nodes); throw failure; };

@@ -35,30 +35,75 @@ function replace(target: object, key: string, expected: Function, wrap: (origina
   return restore;
 }
 
+// A third party may keep an extracted setData or wrap it after us. After
+// detach it must still call the native method without keeping the page alive.
+function forwarding(original: Method, handler: Method | undefined) {
+  return {
+    invoke(this: unknown, ...args: unknown[]) { return Reflect.apply(handler ?? original, this, args); },
+    detach() { handler = undefined; },
+  };
+}
+
+function readNodes(nodes: Template['nodes'], current: () => boolean) {
+  if (!current() || !Array.isArray(nodes)) return;
+  const count = own(nodes, 'length')?.value;
+  if (!Number.isSafeInteger(count) || count < 1 || count > 32) return;
+  const fields: Template['nodes'][number][] = [];
+  const ids = new Set<number>();
+  for (let i = 0; i < count; i++) {
+    if (!current()) return;
+    const node = own(nodes, String(i))?.value;
+    if (!object(node) || !current()) return;
+    const id = own(node, 'id')?.value;
+    if (!Number.isSafeInteger(id) || id < 0 || ids.has(id) || !current()) return;
+    const flag = own(node, 'flag')?.value;
+    if (typeof flag !== 'string' || !current()) return;
+    const parent = own(node, 'parentId');
+    if (parent && !('value' in parent)) return;
+    const parentId = parent?.value;
+    if (parentId !== undefined && !ids.has(parentId)) return;
+    fields.push({ id, flag, parentId });
+    ids.add(id);
+  }
+  return fields;
+}
+
 /** Isolated harness for known flat templates. Never installed on SDK import. */
 export function installVisualRecorder(host: object, options: Options) {
   if (leases.has(host)) return;
   const releases: (() => void)[] = [];
   const instances = new Map<object, { close(): void; stream: number }>();
   const actions = new WeakSet<object>();
-  let leased = false;
+  let owner: { host: object; options: Options } | undefined = { host, options };
+  let leased = false, checking = false;
   let active = true, seq = 0, next = 0;
   function stop() {
     if (!active) return;
     active = false;
+    const previous = owner;
+    owner = undefined;
     for (const stream of instances.values()) stream.close();
-    for (const release of releases.reverse()) release();
-    if (leased) leases.delete(host);
+    for (const release of releases.splice(0).reverse()) release();
+    if (leased && previous) leases.delete(previous.host);
   }
   function live() {
     if (!active) return false;
-    try { if (options.permitted() === true) return active; } catch { /* revoke */ }
+    if (checking) { stop(); return false; }
+    checking = true;
+    try { if (owner?.options.permitted() === true) return active; }
+    catch { /* revoke */ }
+    finally { checking = false; }
     stop();
     return false;
   }
-  function emit(frame: Omit<Frame,'seq'>) {
-    if (!live()) return;
-    try { options.emit({ ...frame, seq: seq++ }); } catch { stop(); }
+  function emit(frame: Omit<Frame,'seq'>, current?: () => boolean) {
+    if (!live() || !owner || (current && !current())) return;
+    try {
+      const options = owner.options;
+      const sink = options.emit;
+      if (!live() || (current && !current())) return;
+      Reflect.apply(sink, options, [{ ...frame, seq: seq++ }]);
+    } catch { stop(); }
   }
   if (!live() || leases.has(host)) return;
   leases.add(host);
@@ -68,11 +113,14 @@ export function installVisualRecorder(host: object, options: Options) {
     const stream = ++next;
     let restore: (() => void) | undefined;
     let ended = false;
+    let forward: ReturnType<typeof forwarding> | undefined;
+    const current = () => !ended && live() && !ended;
     let projection: ReturnType<typeof createFlagProjection> | undefined;
     function close() {
       if (ended) return;
       ended = true;
       projection?.close();
+      forward?.detach();
       restore?.();
       instances.delete(page as object);
     }
@@ -84,16 +132,13 @@ export function installVisualRecorder(host: object, options: Options) {
     try {
       if (instances.size >= 64) return gap();
       instances.set(page, { close, stream });
-      const template = options.template();
-      if (!live() || template.coverage !== 'static-only' || !options.templateHash ||
-          template.templateHash !== options.templateHash || !live()) return gap();
-      const nodes = template.nodes;
-      if (!Array.isArray(nodes) || !nodes.length || nodes.length > 32) return gap();
-      const fields = nodes.map(({ id, flag, parentId }) => ({ id, flag, parentId }));
-      if (fields.some((node,i) => !Number.isSafeInteger(node.id) || node.id < 0 ||
-          (node.parentId !== undefined && !fields.slice(0,i).some(n => n.id === node.parentId))) ||
-          new Set(fields.map(n => n.id)).size !== fields.length) return gap();
-      const project = projection = createFlagProjection(live, ...new Set(fields.map(n => n.flag)));
+      const template = owner?.options.template();
+      if (!template || !current() || template.coverage !== 'static-only' || !current()) return gap();
+      const hash = owner?.options.templateHash;
+      if (!hash || !current() || template.templateHash !== hash || !current()) return gap();
+      const fields = readNodes(template.nodes, current);
+      if (!fields || !current()) return gap();
+      const project = projection = createFlagProjection(current, ...new Set(fields.map(n => n.flag)));
       const read = (kind: 'initial' | 'patch', source: () => unknown) => {
         const frame = project.capture(kind, source);
         if (!('flags' in frame)) return;
@@ -103,25 +148,28 @@ export function installVisualRecorder(host: object, options: Options) {
       const tree = read('initial', () => own(page,'data')?.value);
       if (!tree || !live() || ended) return gap();
       let busy = false;
-      restore = replace(page,'setData',own(page,'setData')?.value, original => function (...args) {
-        if (ended || this !== page || !live()) return Reflect.apply(original,this,args);
-        if (busy) {
-          gap();
-          return Reflect.apply(original,this,args);
-        }
-        busy = true;
-        let patch;
-        try { patch = read('patch', () => args[0]); } catch { gap(); }
-        let result;
-        try { result = Reflect.apply(original,this,args); }
-        catch (error) { gap(); throw error; }
-        finally { busy = false; }
-        if (!patch) gap();
-        else if (!ended && patch.length) emit({ kind:'patch', stream, tree:patch });
-        return result;
+      restore = replace(page,'setData',own(page,'setData')?.value, original => {
+        forward = forwarding(original, function (...args) {
+          if (this !== page || !current()) return Reflect.apply(original,this,args);
+          if (busy) {
+            gap();
+            return Reflect.apply(original,this,args);
+          }
+          busy = true;
+          let patch;
+          try { patch = read('patch', () => args[0]); } catch { gap(); }
+          let result;
+          try { result = Reflect.apply(original,this,args); }
+          catch (error) { gap(); throw error; }
+          finally { busy = false; }
+          if (!patch) gap();
+          else if (!ended && patch.length) emit({ kind:'patch', stream, tree:patch }, () => !ended);
+          return result;
+        });
+        return forward.invoke;
       });
-      if (ended) return restore();
-      emit({ kind:'initial', stream, tree });
+      if (ended) { forward?.detach(); return restore(); }
+      emit({ kind:'initial', stream, tree }, () => !ended);
       return gap;
     } catch { gap(); }
   }
@@ -168,13 +216,17 @@ export function installVisualRecorder(host: object, options: Options) {
   }
   try {
     for (const name of ['Page','Component'] as const) {
-      releases.push(replace(host,name,options.expected[name],original => function (...args) {
+      const release = replace(host,name,options.expected[name],original => function (...args) {
         if (object(args[0]) && live()) {
           try { args[0] = definition(args[0],name === 'Component'); }
           catch { emit({ stream: ++next, kind:'gap' }); }
         }
         return Reflect.apply(original,this,args);
-      }));
+      });
+      // A host can run the new hook inside defineProperty, before release
+      // has been registered with stop().
+      if (!active) { release(); return; }
+      releases.push(release);
     }
   } catch { stop(); return; }
   return {
@@ -185,7 +237,7 @@ export function installVisualRecorder(host: object, options: Options) {
       if (!instance || !object(source) || actions.has(source) || !live() ||
           (action !== 'tap' && action !== 'longpress')) return;
       actions.add(source);
-      emit({ kind:'action', stream: instance.stream, action });
+      emit({ kind:'action', stream: instance.stream, action }, () => instances.get(page) === instance);
     },
   };
 }
