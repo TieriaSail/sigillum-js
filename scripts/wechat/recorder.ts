@@ -16,7 +16,7 @@ const object = (v: unknown): v is object => !!v && typeof v === 'object';
 const own = (o: object, k: string) => Object.getOwnPropertyDescriptor(o, k);
 
 // Only wrap writable own methods. A later installer owns its replacement.
-function replace(target: object, key: string, expected: Function, wrap: (original: Method) => Method) {
+export function replace(target: object, key: string, expected: Function, wrap: (original: Method) => Method) {
   const slot = own(target, key);
   if (!slot?.writable || slot.value !== expected || typeof expected !== 'function') throw Error('occupied');
   const fn = wrap(slot.value);
@@ -37,7 +37,7 @@ function replace(target: object, key: string, expected: Function, wrap: (origina
 
 // A third party may keep an extracted setData or wrap it after us. After
 // detach it must still call the native method without keeping the page alive.
-function forwarding(original: Method, handler: Method | undefined) {
+export function forwarding(original: Method, handler: Method | undefined) {
   return {
     invoke(this: unknown, ...args: unknown[]) { return Reflect.apply(handler ?? original, this, args); },
     detach() { handler = undefined; },

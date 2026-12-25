@@ -22,3 +22,9 @@ Run the archive check above for template boundaries. Then run the following test
 ```sh
 npm test -- wechatProjection wechatLifecycle wechatRoundtrip visualRecorder visualPlayer
 ```
+
+## 使用上游录制器与播放器 · Upstream runtime lab
+
+[受限结构回放示例](../../examples/wechat/README.md)在独立目录生成微信 CommonJS 模块与浏览器 ESM 模块。构建时验证同一份 @arms/miniapp-replay 0.1.0 归档，复用其模板编译器、原版录制器和 Replayer。使用显式字段许可与固定的渲染规则。原有 selectTemplate 和布尔回放接口仍按原规则工作。两条路径都不随 SDK 安装自动启用。
+
+Use the [end-to-end example](../../examples/wechat/README.md) for the separate, reviewed event profile. The original boolean projection remains available. Neither experiment is exported by the published SDK.

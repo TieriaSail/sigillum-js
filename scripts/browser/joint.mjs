@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { archive, engines, output, verify } from '../candidate.mjs';
 import { buildViewer } from '../../examples/offline/build.mjs';
+import { prepare } from '../wechat/arms/prepare.mjs';
+import { capture } from '../wechat/arms/verify.mjs';
 import { sample } from '../../examples/offline/samples.mjs';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Only run on an isolated Actions runner');
@@ -41,10 +43,59 @@ for (const file of execFileSync('tar',['-tzf',packed],{ encoding:'utf8' }).split
   const match = /^package\/dist\/((?:observation|chunk-[\w-]+)\.js)$/.exec(file);
   if (match) modules.set('/a/' + match[1],extract(packed,match[1]));
 }
+// Separate from both packages. Load only the pinned compiler, recorder and
+// player archive for this integration lab. No SDK entry imports the engine.
+const wechat = join(output,'wechat');
+const lock = JSON.parse(readFileSync('scripts/wechat/upstream.lock.json'));
+const upstream = join(output,'arms.tgz');
+assert.equal(lock.url,'https://registry.npmjs.org/@arms/miniapp-replay/-/miniapp-replay-0.1.0.tgz');
+execFileSync('curl',['--fail','--silent','--show-error','--max-time','60','--retry','2','-o',upstream,lock.url]);
+await prepare(upstream,'examples/wechat/fixture',JSON.parse(readFileSync('examples/wechat/policy.json')),wechat);
+const replayFile = JSON.stringify({version:1,recordingId:'demo',index:0,events:await capture(wechat)});
+for (const name of ['index','view','upstream']) {
+  modules.set('/wechat/'+name+'.mjs',readFileSync(join(wechat,'browser',name+'.mjs')));
+}
+writeFileSync(join(dir,'wechat-sample.json'),replayFile);
+writeFileSync(join(dir,'wechat-build.json'),readFileSync(join(wechat,'manifest.json')));
+
+async function verifyWechat(page) {
+  await page.goto(origin+'/');
+  await page.evaluate(async file=>{
+    const {createPlayer}=await import('/wechat/index.mjs');
+    const root=document.querySelector('main');
+    const a=new AbortController(), b=new AbortController();
+    a.signal.addEventListener('abort',e=>e.stopImmediatePropagation());
+    const first=createPlayer(root,file,'demo',a.signal);
+    const second=createPlayer(root,file,'demo',b.signal);
+    const [left,right]=root.children;
+    const count=(frame,kind)=>frame.contentDocument.querySelectorAll('[data-kind="'+kind+'"]').length;
+    if (left.getAttribute('sandbox')!=='allow-same-origin'||count(right,'image')!==2)
+      throw Error('Unexpected baseline');
+    for (const [at,kind,n] of [[10,'button',1],[20,'image',3],[30,'image',3],[40,'map',1],
+      [50,'map',0],[0,'image',2],[30,'image',3]]) {
+      first.seek(at);
+      if (count(left,kind)!==n || first.status().visible!==(at!==50) ||
+          first.status().label!==(at===30?'mark':'') || count(right,'image')!==2)
+        throw Error('Wrong WeChat state at '+at);
+      if (left.contentDocument.querySelector('script,img,button,form,[src],[href]'))
+        throw Error('Unexpected replay content');
+    }
+    first.setSpeed(2);
+    first.play();
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    first.pause();
+    a.abort();
+    first.seek(0);
+    if (!first.status().disposed || root.childElementCount!==1) throw Error('Interrupted cleanup');
+    b.abort();
+    if (root.childElementCount) throw Error('Retained document');
+  },replayFile);
+}
+
 const { default: playwright } = await import('playwright');
 const origin = 'https://example.invalid';
 const pageHTML = '<!doctype html><button>Refresh</button><main></main>';
-const scenarios = ['logging-first','replay-first','offline-viewer'];
+const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay'];
 
 async function host(page, order) {
   await page.goto(origin + '/');
@@ -164,6 +215,7 @@ for (const engine of engines) {
       });
       try {
         if (test === 'offline-viewer') await offline(page,engine,files);
+        else if (test === 'wechat-replay') await verifyWechat(page);
         else files = await host(page,test);
         assert.deepEqual(errors,[]);
         passed.push(test);

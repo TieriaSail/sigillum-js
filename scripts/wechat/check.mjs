@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { selectTemplate } from './select.mjs';
+import { fileURLToPath } from 'node:url';
+import { verify } from './arms/verify.mjs';
 import { compile } from './compile.mjs';
 
 const archive = resolve(process.argv[2]);
@@ -65,5 +67,6 @@ try {
     console.log(name,report.coverage,size ? 'selected '+size : 'declined');
   }
   assert.throws(() => compile(template, dir, join(dir, 'bad')), /Unexpected upstream archive/);
+  await verify(archive,fileURLToPath(new URL('../../examples/wechat/',import.meta.url)),dir);
   console.log(JSON.stringify({ first, dynamic }, null, 2));
 } finally { rmSync(dir, { recursive: true, force: true }); }

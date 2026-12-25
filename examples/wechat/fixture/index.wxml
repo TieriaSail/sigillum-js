@@ -1,0 +1,11 @@
+<view class="catalog">
+  <view wx:if="{{ready && !busy}}">
+    <text>PRIVATE title</text>
+    <view wx:for="{{products}}" wx:key="id">
+      <text>{{item.name}}</text>
+      <image src="{{item.cover}}"/>
+    </view>
+  </view>
+  <view wx:elif="{{busy}}"><button>Loading</button></view>
+  <view wx:else><map/><canvas/></view>
+</view>
