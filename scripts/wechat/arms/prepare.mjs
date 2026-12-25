@@ -51,28 +51,84 @@ function condition(raw, flags) {
   return raw;
 }
 
-export function review(bytes, report, { page, flags, listLengths = [] }) {
+export function review(bytes, report, { page, flags, listLengths = [], groups = [], surfaces }) {
   assert.ok(report.coverage === 'static-only' && digest(bytes) === report.mapSha256, 'Template mismatch');
   const map = JSON.parse(bytes);
   assert.ok(map.version === '1.1.0' && map.hash === report.templateHash && Object.hasOwn(map.pages, page));
   assert.ok(Array.isArray(flags) && Array.isArray(listLengths));
-  const fields = [...flags, ...listLengths];
+  assert.ok(Array.isArray(groups));
+  for (const g of groups) {
+    assert.ok(
+      surfaces &&
+        plain(g.field) &&
+        plain(g.child) &&
+        Number.isInteger(g.maxGroups) &&
+        g.maxGroups > 0 &&
+        g.maxGroups <= 16 &&
+        Number.isInteger(g.maxItems) &&
+        g.maxItems > 0 &&
+        g.maxItems <= 32,
+      'Invalid group bounds',
+    );
+  }
+  const fields = [...flags, ...listLengths, ...groups.map((g) => g.field)];
   assert.ok(fields.length <= 32 && fields.every(plain) && new Set(fields).size === fields.length);
   const { template, conditionRenders: rules } = map.pages[page];
-  const used = new Set();
+  // Version 3 pins a stable, ordered root for every measured surface.
+  // Local IDs are checked here and do not enter the replay or generated plan.
+  if (surfaces !== undefined) {
+    assert.ok(
+      Array.isArray(surfaces) &&
+        surfaces.length > 0 &&
+        surfaces.length <= 16 &&
+        template.length === surfaces.length,
+    );
+    const ids = surfaces.map((s) => s.id);
+    assert.equal(new Set(ids).size, ids.length);
+    for (const [i, s] of surfaces.entries()) {
+      const n = template[i];
+      assert.ok(
+        plain(s.id) &&
+          n.type === 'element' &&
+          n.attrs?.id === s.id &&
+          !n.dynamicAttrs?.id &&
+          !n.for &&
+          !n.condition,
+        'Unstable surface',
+      );
+      if (s.kind === 'component') {
+        assert.ok(n.component && n.tag === s.tag && !n.children?.length, 'Expected reviewed component');
+      } else {
+        assert.ok(['view', 'scroll-view'].includes(s.kind) && n.tag === s.kind && !n.component);
+        if (s.kind === 'scroll-view') assert.equal(n.attrs['scroll-y'], 'true');
+      }
+    }
+  }
+  const used = new Set(),
+    expanded = new Set();
   let count = 0,
     index = 0;
-  function visit(nodes, depth, repeat) {
+  function visit(nodes, depth, repeat, outer) {
     assert.ok(Array.isArray(nodes) && depth <= 24);
-    return nodes.map((node) => {
+    return nodes.map((node, position) => {
       count += repeat;
       assert.ok(count <= 512, 'Template too large');
       if (node.type === 'text') return { type: 'text', segments: ['***'] };
+      const slot = depth === 1 ? surfaces?.[position] : undefined;
+      if (slot?.kind === 'component') {
+        // Do not execute or serialize the component, attributes, or slot data.
+        for (const attrs of [node.attrs, node.dynamicAttrs])
+          for (const key of Object.keys(attrs ?? {}))
+            assert.ok(!['hidden', 'style'].includes(key), 'Unsupported component visibility');
+        return { type: 'element', tag: 'view', children: [] };
+      }
       assert.ok(node.type === 'element' && tags.has(node.tag) && !node.component, 'Unsupported node');
       for (const attrs of [node.attrs, node.dynamicAttrs]) {
         for (const key of Object.keys(attrs ?? {}))
           assert.ok(
-            ['class', 'id', 'src', 'alt', 'mode'].includes(key) || /^(?:bind|catch|data-)/.test(key),
+            ['class', 'id', 'src', 'alt', 'mode'].includes(key) ||
+              (key === 'scroll-y' && slot?.kind === 'scroll-view' && attrs === node.attrs) ||
+              /^(?:bind|catch|data-)/.test(key),
             'Unsupported attribute',
           );
       }
@@ -84,24 +140,52 @@ export function review(bytes, report, { page, flags, listLengths = [] }) {
         for (const name of raw.match(/\w+/g)) used.add(name);
         safe.condition = { raw };
       }
-      let times = repeat;
+      let times = repeat,
+        context = outer;
       if (node.for) {
         const { list, item, index: local } = node.for;
-        assert.ok(
-          repeat === 1 && listLengths.includes(list.raw) && item === 'item' && local === 'index',
-          'Only reviewed list lengths are supported',
-        );
-        used.add(list.raw);
-        times = 64;
-        count += times - 1;
-        assert.ok(count <= 512);
+        assert.equal(local, 'index');
+        if (outer) {
+          const { rule, alias } = outer;
+          assert.ok(
+            rule &&
+              list.raw === alias + '.' + rule.child &&
+              (item === 'item' || plain(item)) &&
+              item !== alias &&
+              !fields.includes(item),
+            'Unsupported nested loop',
+          );
+          times = repeat * rule.maxItems;
+          expanded.add(rule.field);
+          context = {};
+        } else {
+          const rule = groups.find((g) => g.field === list.raw);
+          if (rule) {
+            assert.ok((item === 'item' || plain(item)) && !fields.includes(item));
+            times = rule.maxGroups;
+          } else {
+            assert.ok(
+              listLengths.includes(list.raw) && item === 'item',
+              'Only reviewed list lengths are supported',
+            );
+            times = 64;
+          }
+          used.add(list.raw);
+          context = { rule, alias: item };
+        }
+        count += times - repeat;
+        assert.ok(count <= 512, 'Template too large');
         safe.for = { list: { raw: list.raw }, item, index: local };
       }
-      if (node.children) safe.children = visit(node.children, depth + 1, times);
+      if (node.children) safe.children = visit(node.children, depth + 1, times, context);
       return safe;
     });
   }
   const tree = visit(template, 1, 1);
+  assert.ok(
+    groups.every((g) => expanded.has(g.field)),
+    'Missing reviewed nested loop',
+  );
   assert.ok(count && index === rules.length && fields.every((k) => used.has(k)), 'Review field list');
   const conditionRenders = rules.map((r, i) => ({
     id: 'index#c' + i,
@@ -112,6 +196,17 @@ export function review(bytes, report, { page, flags, listLengths = [] }) {
   return {
     flags,
     listLengths,
+    ...(surfaces
+      ? {
+          surfaces: surfaces.map((s) => s.kind),
+          groups: groups.map(({ field, child, maxGroups, maxItems }) => ({
+            field,
+            child,
+            maxGroups,
+            maxItems,
+          })),
+        }
+      : {}),
     map: {
       version: map.version,
       hash: map.hash,
@@ -187,7 +282,8 @@ module.exports = { templateMap, record, createSegments };
     writeFileSync(
       join(web, 'index.mjs'),
       `import { Replayer } from './upstream.mjs';
-import { mount } from './view.mjs';
+import { mount, journey } from './view.mjs';
+export const createJourney = (container, pages, signal) => journey(Replayer, container, pages, signal);
 export const createPlayer = (container, file, id, signal) => mount(Replayer, container, file, id, signal);
 `,
     );
@@ -207,7 +303,13 @@ export const createPlayer = (container, file, id, signal) => mount(Replayer, con
       JSON.stringify(
         {
           version: 1,
-          engine: { adapter: 'arms', api: 1, reads: [1, 2], writes: [1, 2], defaultVersion: 1 },
+          engine: {
+            adapter: 'arms',
+            api: 1,
+            reads: [1, 2, 3],
+            writes: plan.surfaces ? [3] : [1, 2],
+            defaultVersion: plan.surfaces ? null : 1,
+          },
           report,
           hashes,
         },

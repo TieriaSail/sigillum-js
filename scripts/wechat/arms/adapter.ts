@@ -27,7 +27,7 @@ export function armsClock(Backend: Replayer): Clock {
         }
         // On rewind ARMS sends the preceding page scroll before the chosen
         // checkpoint. Our v2 snapshots already carry their own complete offset.
-        if (!baseline && e.type === 3 && e.data.source === 1) return;
+        if (!baseline && e.type === 3 && [1, 6, 8].includes(e.data.source)) return;
         if (e.type === 2) baseline = true;
         sink.event(e);
       },
@@ -63,6 +63,7 @@ export function armsCapture(factory: () => Recorder): CaptureEngine {
             receive(e);
           },
           maskInput: true,
+          scrollThrottleMs: 0,
           styleEnabled: false,
           checkpointMaxMutations: max,
           checkpointMaxIntervalMs: max,
@@ -70,7 +71,7 @@ export function armsCapture(factory: () => Recorder): CaptureEngine {
         });
         if (closed) return stop();
         release = stop;
-        def = engine.page({ interact() {} });
+        def = engine.page({ interact() {}, scroll() {} });
         if (!closed) def.onLoad.call(page);
         if (!closed) def.onShow.call(page);
         if (!closed) def.onReady.call(page);
@@ -79,6 +80,15 @@ export function armsCapture(factory: () => Recorder): CaptureEngine {
       action(kind, timestamp) {
         if (kind === 'mark') engine.addCustomEvent('mark');
         else def.interact.call(page, { type: kind, timeStamp: timestamp, target: {}, currentTarget: {} });
+      },
+      scrollView(slot, top, timestamp) {
+        def.scroll.call(page, {
+          type: 'scroll',
+          timeStamp: timestamp,
+          currentTarget: { id: 's' + slot },
+          target: {},
+          detail: { scrollTop: top },
+        });
       },
       hide: () => def.onHide.call(page),
       close() {

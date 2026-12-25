@@ -1,0 +1,15 @@
+<view id="title">
+  <button wx:if="{{busy}}">Working</button>
+  <text wx:else>PRIVATE title</text>
+</view>
+<scroll-view id="products" scroll-y="true" bindscroll="onListScroll">
+  <view wx:for="{{groups}}" wx:for-item="group">
+    <view wx:for="{{group.items}}" wx:for-item="entry">
+      <text>{{entry.title}}</text><image src="{{entry.url}}"/>
+    </view>
+  </view>
+</scroll-view>
+<lab-badge id="badge" label="{{privateLabel}}"/>
+<scroll-view id="more" scroll-y="true" bindscroll="onMoreScroll">
+  <image/><image/><image/><image/>
+</scroll-view>

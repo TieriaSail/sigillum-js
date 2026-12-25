@@ -1,3 +1,4 @@
+import { advance, detail, initial, type Box, type Surface, type Detail } from './surface';
 import { forwarding, replace } from '../recorder';
 import {
   check,
@@ -21,6 +22,8 @@ import type { Action, CaptureEngine, Plan, Values } from '../engine';
 type Options = {
   version?: Version;
   scrollPermitted?: () => boolean;
+  layoutPermitted?: () => boolean;
+  componentsPermitted?: () => boolean;
   templateMap: Plan;
   permitted: () => boolean;
   actions?: () => boolean;
@@ -31,7 +34,10 @@ type Options = {
   checkpointMaxBytes?: number;
 };
 type Pending =
-  { time: number; top: number } | { time: number; values: Values } | { time: number; action: Action };
+  | { time: number; detail: Detail }
+  | { time: number; top: number }
+  | { time: number; values: Values }
+  | { time: number; action: Action };
 
 function capture(plan: Plan, read: () => unknown, live: () => boolean) {
   check(live());
@@ -51,8 +57,55 @@ function capture(plan: Plan, read: () => unknown, live: () => boolean) {
       values[key] = Array.from({ length: size }, () => ({}));
     }
   }
+  for (const { field, child, maxItems, maxGroups } of plan.groups ?? []) {
+    check(live());
+    const groups = Object.getOwnPropertyDescriptor(row, field)?.value;
+    check(live() && Array.isArray(groups));
+    const count = Object.getOwnPropertyDescriptor(groups, 'length')?.value;
+    check(valid(count) && count <= maxGroups);
+    values[field] = Array.from({ length: count }, (_, i) => {
+      check(live());
+      const group = Object.getOwnPropertyDescriptor(groups, String(i))?.value;
+      check(live() && group && typeof group === 'object');
+      const children = Object.getOwnPropertyDescriptor(group, child)?.value;
+      check(live() && Array.isArray(children));
+      const size = Object.getOwnPropertyDescriptor(children, 'length')?.value;
+      check(valid(size) && size <= maxItems);
+      return { [child]: Array.from({ length: size }, () => ({})) };
+    });
+  }
   check(live());
   return values;
+}
+
+function initialLayout(rows: Box[], count: number, live: () => boolean) {
+  const take = (o: object, k: string) => {
+    check(live());
+    return Object.getOwnPropertyDescriptor(o, k)?.value;
+  };
+  const nodes = Array.from({ length: count }, (_, i) => {
+    const row = take(rows, String(i));
+    check(row && typeof row === 'object');
+    function px(key: string) {
+      const value = take(row, key);
+      check(Number.isFinite(value));
+      return Math.round(value);
+    }
+    return {
+      selector: 's' + i,
+      rect: {
+        left: px('left'),
+        top: px('top'),
+        width: px('width'),
+        height: px('height'),
+        radius: px('radius'),
+        tone: take(row, 'tone'),
+      },
+    };
+  });
+  const result = detail({ source: 5, pageRoute: 'index', nodes });
+  check(result.source === 5);
+  return result.nodes;
 }
 
 // The generated entry passes a build-reviewed map, never a map from a recording.
@@ -65,7 +118,7 @@ export function createRecorder(factory: CaptureEngine, templateMap: Plan) {
   return function record(options: Options) {
     check(options.templateMap === templateMap && typeof options.emit === 'function');
     const { version = 1 } = options;
-    check(format(version));
+    check(format(version) && (version === 3) === !!plan.surfaces);
     const count = options.checkpointMaxMutations ?? 1000,
       interval = options.checkpointMaxIntervalMs ?? 300000;
     const bytes = options.checkpointMaxBytes ?? 1048576;
@@ -131,12 +184,17 @@ function start(
     updates = 0,
     weight = 0,
     total = 0;
-  let top = version === 2 ? 0 : undefined;
+  let top = version === 1 ? undefined : 0;
+  let surfaces: Surface[] | undefined;
+  let revision = 0;
+  let scrollSlot: number | undefined;
   const pending: Pending[] = [];
   function end(next: 'closed' | 'gap') {
     if (!owner) return;
     owner = undefined;
     state = next;
+    surfaces = undefined;
+    revision++;
     pending.length = 0;
     detach?.();
     detach = undefined;
@@ -151,6 +209,17 @@ function start(
   function live() {
     if (owner && owner.permitted() === true && owner) {
       if (version === 1) return true;
+      if (version === 3) {
+        if (
+          owner.layoutPermitted?.() !== true ||
+          !owner ||
+          (plan.surfaces?.includes('component') && owner.componentsPermitted?.() !== true) ||
+          !owner
+        ) {
+          end('closed');
+          return false;
+        }
+      }
       if (owner.scrollPermitted?.() === true && owner && owner.permitted() === true && owner) return true;
     }
     end('closed');
@@ -190,6 +259,7 @@ function start(
       if (!live() || !allowed) return;
     }
     tree = reduce(tree, e);
+    surfaces = advance(surfaces, e, tree);
     weight += output.length;
     total++;
     if (e.type === 2) {
@@ -202,7 +272,25 @@ function start(
   function apply(job: Pending) {
     time = job.time;
     check(live() && engine && current && tree);
-    if ('top' in job) {
+    if ('detail' in job) {
+      const d = job.detail;
+      check(surfaces);
+      if (d.source === 8) {
+        const slot = Number(d.scrollId.slice(1));
+        if (surfaces[slot].scrollTop === d.scrollTop) return;
+        check(engine.scrollView);
+        scrollSlot = slot;
+        try {
+          engine.scrollView(slot, d.scrollTop, time);
+          check(scrollSlot === undefined);
+        } finally {
+          scrollSlot = undefined;
+        }
+      } else {
+        if (d.source === 6 && surfaces[Number(d.componentId.slice(1))].active === d.fields.active) return;
+        send({ timestamp: time, type: 3, data: d });
+      }
+    } else if ('top' in job) {
       if (job.top === top) return;
       top = job.top;
       send(pageScroll(time, top));
@@ -211,7 +299,18 @@ function start(
       for (const key of Object.keys(job.values)) {
         const next = job.values[key],
           prev = current[key];
-        if (Array.isArray(next) ? !Array.isArray(prev) || prev.length !== next.length : prev !== next)
+        const group = plan.groups?.find((g) => g.field === key);
+        if (
+          Array.isArray(next)
+            ? !Array.isArray(prev) ||
+              prev.length !== next.length ||
+              (group &&
+                next.some(
+                  (entry, i) =>
+                    Reflect.get(entry, group.child).length !== Reflect.get(prev[i], group.child).length,
+                ))
+            : prev !== next
+        )
           delta[key] = next;
       }
       if (!Object.keys(delta).length) return;
@@ -241,13 +340,14 @@ function start(
             ? 'interval'
             : undefined;
     if (reason && tree && live()) {
-      const e = snapshot(tree, time, top);
+      const e = snapshot(tree, time, top, surfaces);
       e.data.checkpoint = { id: 'c' + total, reason, baseEventCount: total };
       send(e);
     }
   }
   function queue(job: Pending) {
     check(state === 'loading' || state === 'ready');
+    if ('values' in job || 'top' in job) revision++;
     if (state === 'ready') apply(job);
     else {
       check(pending.length < 128);
@@ -258,7 +358,15 @@ function start(
     if (!owner) return;
     const deliver = () => {
       check(engine && live());
-      const e = project(value, time);
+      const e = project(value, time, scrollSlot === undefined ? 1 : 3);
+      if (scrollSlot !== undefined) {
+        check(
+          state === 'ready' && e.type === 3 && e.data.source === 8 && e.data.scrollId === 's' + scrollSlot,
+        );
+        scrollSlot = undefined;
+        send(e);
+        return;
+      }
       if (state === 'loading') {
         if (total === 0) {
           check(e.type === 4 && !e.data.viewEnd);
@@ -266,7 +374,7 @@ function start(
           return;
         }
         check(total === 1 && e.type === 2 && !e.data.checkpoint);
-        send(snapshot(e.data.dom, time, top));
+        send(snapshot(e.data.dom, time, top, plan.surfaces ? initial(plan.surfaces) : undefined));
         if (!owner) return;
         state = 'ready';
         while (pending.length && owner) apply(pending.shift()!);
@@ -343,7 +451,7 @@ function start(
     update: (read: () => unknown) => guard(() => queue({ time: clock(), values: capture(plan, read, live) })),
     // Page scroll only. Never read the event, component ID, target or dataset.
     scroll: (read: () => number) =>
-      version === 2 &&
+      version !== 1 &&
       guard(() => {
         const time = clock();
         if (!live()) return;
@@ -352,6 +460,75 @@ function start(
         const top = Math.max(0, Math.round(raw));
         check(offset(top));
         if (live()) queue({ time, top });
+      }),
+    // Request after rendering. A newer request, data update, page scroll
+    // or disposal invalidates outstanding measurement callbacks.
+    measure: () => {
+      let token = 0;
+      if (
+        version !== 3 ||
+        (state !== 'ready' && state !== 'loading') ||
+        !guard(() => {
+          token = ++revision;
+        })
+      )
+        return;
+      return (read: () => Box[]) =>
+        token === revision &&
+        guard(() => {
+          const time = clock();
+          if (!live() || token !== revision) return;
+          revision++;
+          const rows = read();
+          const count = plan.surfaces!.length;
+          check(
+            live() && Array.isArray(rows) && Object.getOwnPropertyDescriptor(rows, 'length')?.value === count,
+          );
+          const nodes = initialLayout(rows, count, live);
+          if (live()) queue({ time, detail: { source: 5, pageRoute: 'index', nodes } });
+        });
+    },
+    scrollView: (slot: number, read: () => number) =>
+      version === 3 &&
+      guard(() => {
+        check(valid(slot) && plan.surfaces?.[slot] === 'scroll-view');
+        const time = clock();
+        if (!live()) return;
+        const value = read();
+        check(Number.isFinite(value));
+        const scrollTop = Math.max(0, Math.round(value));
+        check(offset(scrollTop));
+        if (live())
+          queue({
+            time,
+            detail: {
+              source: 8,
+              pageRoute: 'index',
+              scrollId: 's' + slot,
+              scrollTop,
+              target: { id: '', dataset: {} },
+            },
+          });
+      }),
+    component: (slot: number, read: () => boolean) =>
+      version === 3 &&
+      guard(() => {
+        check(valid(slot) && plan.surfaces?.[slot] === 'component');
+        const time = clock();
+        if (!live()) return;
+        const active = read();
+        check(typeof active === 'boolean');
+        if (live())
+          queue({
+            time,
+            detail: {
+              source: 6,
+              pageRoute: 'index',
+              componentId: 's' + slot,
+              componentTag: 'component',
+              fields: { active },
+            },
+          });
       }),
     action: (type: 'tap' | 'longpress') => action(type),
     addCustomEvent: (tag: 'mark') => action(tag),

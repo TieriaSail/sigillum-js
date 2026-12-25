@@ -41,3 +41,7 @@ node scripts/wechat/upstream.mjs inspect "$work/arms-miniapp-replay-$version.tgz
 ## English summary
 
 Keep the audited upstream release pinned. Run the monthly metadata check and inspect changed archives before any isolated trial. Exit 2 requires manual review. Neither command approves or installs a release. Keep the compiler patch, notices and both independent CI download pins under review. The capture session and playback clock are internal build-time ports. A recording never selects the backend. Preserve historical bytes, deploy compatible readers first and keep them available on rollback.
+
+## 布局格式与回退
+
+[滚动 v2 原件](history/scroll-v2.json)来自 70b66a1 的隔离 CI，与 v1 一起逐字节验证。新的 [v3 示例](../../examples/wechat/surfaces/README.md)需显式审核顶层布局与独立授权。只读查看器支持三个版本。不同模板的写入格式见构建清单。未安装新版读取器前不要分发 v3 录像。persistTail 默认关闭，回退写入方前应先用支持草稿的版本排空持久化队列。

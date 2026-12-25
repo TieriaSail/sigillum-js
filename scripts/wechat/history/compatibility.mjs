@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -14,7 +15,12 @@ export async function compatibility(folder, events) {
     original,
     'Default writer changed. Review the protocol instead of regenerating the archive.',
   );
-  const scroll = await scrollSample(folder);
+  const scroll = readFileSync(new URL('scroll-v2.json', import.meta.url), 'utf8');
+  assert.equal(
+    createHash('sha256').update(scroll).digest('hex'),
+    '84a6430adb2d3c196248638d94520dc5ad6a64e223ce4d5bc7721e40d8716a52',
+  );
+  assert.equal(await scrollSample(folder), scroll, 'Version 2 output changed');
   const updated = JSON.parse(scroll);
   assert.deepEqual(
     updated.events.map((e) => e.data.scrollTop ?? null),

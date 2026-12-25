@@ -1,16 +1,9 @@
+import { advance, detail, readSurfaces, type Detail, type Surface } from './surface';
 import { projectionJSON } from '../../../src/observation/projectionJSON';
 
 export const json = projectionJSON;
-export function check(condition: unknown): asserts condition {
-  if (!condition) throw Error('Invalid projected replay');
-}
-export const valid = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
-export const id = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(v);
-
-// File versions belong to Sigillum, independently of the upstream npm version.
-export type Version = 1 | 2;
-export const format = (v: unknown): v is Version => v === 1 || v === 2;
-export const offset = (v: unknown): v is number => valid(v) && v <= 1000000;
+import { check, valid, id, format, offset, type Version } from './guards';
+export { check, valid, id, format, offset, type Version };
 
 export type Node =
   { type: 'text'; text: '***' } | { type: 'element'; tag: string; attrs: object; children: Node[] };
@@ -23,11 +16,19 @@ export type Event = { timestamp: number } & (
   | { type: 4; data: { route: 'index'; viewEnd?: true } }
   | {
       type: 2;
-      data: { route: 'index'; initialData: object; dom: Node[]; scrollTop?: number; checkpoint?: Checkpoint };
+      data: {
+        route: 'index';
+        initialData: object;
+        dom: Node[];
+        scrollTop?: number;
+        surfaces?: Surface[];
+        checkpoint?: Checkpoint;
+      };
     }
   | {
       type: 3;
       data:
+        | Detail
         | { source: 1; pageRoute: 'index'; scrollTop: number }
         | { source: 9; pageRoute: 'index'; patches: Patch[] }
         | {
@@ -95,11 +96,13 @@ export function project(input: any, timestamp: number, version: Version = 1): Ev
         initialData: {},
         dom: d.dom.map((n: unknown) => node(n, budget, 1)),
       };
-      if (version === 2) {
+      if (version !== 1) {
         const top = d.scrollTop;
         check(offset(top));
         data.scrollTop = top;
       } else check(d.scrollTop === undefined);
+      if (version === 3) data.surfaces = readSurfaces(d.surfaces);
+      else check(d.surfaces === undefined);
       if (d.checkpoint !== undefined) {
         const { id, reason, baseEventCount } = d.checkpoint;
         check(
@@ -112,8 +115,11 @@ export function project(input: any, timestamp: number, version: Version = 1): Ev
       return { timestamp, type: 2, data };
     }
     case 3: {
+      if (version === 3 && (d.source === 5 || d.source === 6 || d.source === 8)) {
+        return { timestamp, type: 3, data: detail(d) };
+      }
       if (d.source === 1) {
-        check(version === 2);
+        check(version !== 1);
         return pageScroll(timestamp, d.scrollTop);
       }
       if (d.source === 3) {
@@ -195,12 +201,23 @@ export function reduce(tree: Node[] | undefined, e: Event) {
   }
   return tree;
 }
-export function snapshot(tree: Node[], timestamp: number, scrollTop?: number): Extract<Event, { type: 2 }> {
+export function snapshot(
+  tree: Node[],
+  timestamp: number,
+  scrollTop?: number,
+  surfaces?: Surface[],
+): Extract<Event, { type: 2 }> {
   check(scrollTop === undefined || offset(scrollTop));
   return {
     timestamp,
     type: 2,
-    data: { route: 'index', initialData: {}, dom: tree, ...(scrollTop === undefined ? {} : { scrollTop }) },
+    data: {
+      route: 'index',
+      initialData: {},
+      dom: tree,
+      ...(scrollTop === undefined ? {} : { scrollTop }),
+      ...(surfaces ? { surfaces: readSurfaces(surfaces) } : {}),
+    },
   };
 }
 export type File = { version: Version; recordingId: string; index: number; events: Event[] };
@@ -216,6 +233,7 @@ export function decode(file: string, recordingId: string): File {
       raw.events.length <= 4096,
   );
   const events: Event[] = [];
+  let surfaces: Surface[] | undefined;
   let tree: Node[] | undefined,
     last = 0;
   for (const value of raw.events) {
@@ -226,6 +244,7 @@ export function decode(file: string, recordingId: string): File {
     else if (events.length === 1) check(e.type === 2 && e.timestamp === events[0].timestamp);
     else if (e.type === 4) check(e.data.viewEnd && events.length === raw.events.length - 1);
     tree = reduce(tree, e);
+    surfaces = advance(surfaces, e, tree);
     events.push(e);
   }
   const clean: File = { version: raw.version, recordingId, index: raw.index, events };

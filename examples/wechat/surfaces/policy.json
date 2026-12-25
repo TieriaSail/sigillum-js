@@ -1,0 +1,11 @@
+{
+  "page":"index",
+  "flags":["busy"],
+  "groups":[{"field":"groups","child":"items","maxGroups":6,"maxItems":16}],
+  "surfaces":[
+    {"id":"title","kind":"view"},
+    {"id":"products","kind":"scroll-view"},
+    {"id":"badge","kind":"component","tag":"lab-badge"},
+    {"id":"more","kind":"scroll-view"}
+  ]
+}

@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { archive, engines, output, verify } from '../candidate.mjs';
 import { buildViewer } from '../../examples/offline/build.mjs';
 import { prepare } from '../wechat/arms/prepare.mjs';
+import { sample as sceneSample } from '../../examples/wechat/surfaces/replay.mjs';
 import { historicalFile } from '../wechat/history/check.mjs';
 import { scrollSample } from '../../examples/wechat/scroll.mjs';
 import { capture } from '../wechat/arms/verify.mjs';
@@ -64,6 +65,57 @@ const legacy = historicalFile();
 assert.equal(replayFile,legacy);
 const scroll = await scrollSample(wechat);
 writeFileSync(join(dir,'wechat-scroll.json'),scroll);
+
+const scene = join(output,'scene');
+const scenePath = 'examples/wechat/surfaces';
+await prepare(upstream,scenePath+'/fixture',JSON.parse(readFileSync(scenePath+'/policy.json')),scene);
+for (const name of ['index','view','upstream']) {
+  assert.deepEqual(readFileSync(join(scene,'browser',name+'.mjs')),modules.get('/wechat/'+name+'.mjs'));
+}
+const visits = await sceneSample(scene);
+writeFileSync(join(dir,'visits.json'),JSON.stringify(visits));
+writeFileSync(join(dir,'scene-build.json'),readFileSync(join(scene,'manifest.json')));
+
+async function verifyScenes(page,engine) {
+  await page.goto(origin+'/');
+  const moments=[0,800,1600,2400,3200,4000,4500,4800,5000,5800,6600,7400,8200,9000,9500,7400,2400,800,0];
+  const trace = await page.evaluate(async ({visits,moments})=>{
+    const {createJourney}=await import('/wechat/index.mjs');
+    const root=document.querySelector('main'), grant=new AbortController();
+    const player=createJourney(root,visits,grant.signal);
+    const frame=root.firstElementChild,doc=frame.contentDocument;
+    frame.style.width='320px';
+    frame.style.height='420px';
+    const result=[];
+    for (const time of moments) {
+      player.seek(time);
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      const row=doc.querySelector('main').children;
+      const status=player.status();
+      if (!status.complete || status.position!==time || status.visible!==!!row.length)
+        throw Error('Invalid page boundary '+time);
+      if(doc.querySelector('style[src],script,img,input,button,form,[href],[src]') ||
+         window.scrollY!==0 || frame.contentWindow.scrollY!==0)
+        throw Error('Unexpected host effect '+time);
+      if(!row.length){ result.push([time,status.page]);continue; }
+      const rect=row[1].getBoundingClientRect();
+      result.push([time,status.page,row[1].scrollTop,row[3].scrollTop,row[2].textContent,
+        row[1].querySelectorAll('[data-kind="image"]').length,
+        rect.left,rect.top,rect.width,rect.height,
+        frame.contentWindow.getComputedStyle(row[2]).borderRadius,row[0].dataset.tone]);
+    }
+    grant.abort();
+    if(root.children.length)throw Error('View still mounted');
+    return result;
+  },{visits,moments});
+  writeFileSync(join(dir,engine+'-scene.json'),JSON.stringify(trace));
+  assert.deepEqual(trace,moments.map(time=>{
+    const second=time>=5000,t=time%5000,visit=Number(second);
+    if(t>=4500)return [time,visit];
+    return [time,visit,t>=800&&t<4000?(second?64:124):0,t>=1600?(second?88:52):0,
+      (t>=3200)!==second?'ON':'OFF',t>=2400?6:5,10,72,280,second?156:204,'22px',second?'teal':'ink'];
+  }));
+}
 
 async function verifyWechatHistory(page,engine) {
   await page.goto(origin+'/');
@@ -132,7 +184,7 @@ async function verifyWechat(page) {
 const { default: playwright } = await import('playwright');
 const origin = 'https://example.invalid';
 const pageHTML = '<!doctype html><button>Refresh</button><main></main>';
-const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history'];
+const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history','wechat-scenes'];
 
 async function host(page, order) {
   await page.goto(origin + '/');
@@ -254,6 +306,7 @@ for (const engine of engines) {
         if (test === 'offline-viewer') await offline(page,engine,files);
         else if (test === 'wechat-replay') await verifyWechat(page);
         else if (test === 'wechat-history') await verifyWechatHistory(page,engine);
+        else if (test === 'wechat-scenes') await verifyScenes(page,engine);
         else files = await host(page,test);
         assert.deepEqual(errors,[]);
         passed.push(test);

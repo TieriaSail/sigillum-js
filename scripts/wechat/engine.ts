@@ -2,7 +2,14 @@
 import type { Event } from './arms/wire';
 
 export type Values = Record<string, boolean | object[]>;
-export type Plan = { flags: string[]; listLengths: string[]; map: object };
+export type Group = { field: string; child: string; maxGroups: number; maxItems: number };
+export type Plan = {
+  flags: string[];
+  listLengths: string[];
+  map: object;
+  surfaces?: import('./arms/surface').Kind[];
+  groups?: Group[];
+};
 export type Action = 'tap' | 'longpress' | 'mark';
 
 // Source receives only a private copy of the plan and approved structural values.
@@ -15,6 +22,7 @@ export type CaptureEngine = (
   start(values: Values): void;
   update(delta: Values): void;
   action(kind: Action, timestamp: number): void;
+  scrollView?(slot: number, top: number, timestamp: number): void;
   hide(): void;
   close(): void;
 };

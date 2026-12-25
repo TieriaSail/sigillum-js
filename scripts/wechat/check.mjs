@@ -1,3 +1,4 @@
+import { verifyScene } from './arms/scene-check.mjs';
 import { verifyReview } from './history/check.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -70,5 +71,6 @@ try {
   }
   assert.throws(() => compile(template, dir, join(dir, 'bad')), /Unexpected upstream archive/);
   await verify(archive,fileURLToPath(new URL('../../examples/wechat/',import.meta.url)),dir);
+  await verifyScene(archive,fileURLToPath(new URL('../../examples/wechat/',import.meta.url)),dir);
   console.log(JSON.stringify({ first, dynamic }, null, 2));
 } finally { rmSync(dir, { recursive: true, force: true }); }

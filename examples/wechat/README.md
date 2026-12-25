@@ -111,3 +111,9 @@ Build the fixture with the commands above. Keep the generated miniapp and browse
 Use one recording per page and grant. Call observe only for a known writable own method with synchronous data updates. Otherwise explicitly forward a lazy full state with ready and update on a fresh instance. Never mix both modes. The queue stores sealed parts only. Use one writer, resend identical bytes after lost responses and advance only after matching durable receipts. On withdrawal stop capture, erase local storage, destroy playback and discard all exported copies. Device validation is pending.
 
 The default file format remains v1. Opt into file version 2 on both recorder and queue only after deploying a dual-version reader. Require scrollPermitted, include scroll consent in storage authorization, and forward only the lazy page scroll offset. The viewer restores that target at checkpoints and on segment recovery. Component scrolling and pixel-level fidelity are outside this profile.
+
+## 6. 顶层布局与跨页实验
+
+[受限布局、组件滚动、两层列表和跨页回放](surfaces/README.md)使用单独的 v3 录像策略及示例。原有 v1 和 v2 读取与写入仍按本页约定。可为队列显式启用 persistTail 来保护最近一次成功写入的未封段数据。默认关闭，启用前需评估同步写入开销。
+
+See the [v3 fixture and API](surfaces/README.md) for measured layout, independent scroll views, nested lists, page transitions and opt-in tail persistence.

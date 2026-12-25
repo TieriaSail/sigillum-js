@@ -1,3 +1,4 @@
+import { advance, type Surface } from './surface';
 import { revocableWrite } from '../../../src/observation/revocableWrite';
 import {
   check,
@@ -15,7 +16,7 @@ import {
 } from './wire';
 
 type Segment = { index: number; bytes: string; sha256: string };
-type Queue = { key: string; next: number; pending: Segment[] };
+type Queue = { key: string; next: number; pending: Segment[]; draft?: Segment };
 type Ack = {
   recordingId: string;
   scope: string;
@@ -28,6 +29,7 @@ type Ack = {
 };
 type Options = {
   version?: Version;
+  persistTail?: boolean;
   scope: string;
   identityEpoch: number;
   policyVersion: string;
@@ -49,6 +51,7 @@ const limit = 262144;
 export function createSegments(options: Options) {
   const {
     version = 1,
+    persistTail = false,
     scope,
     identityEpoch,
     policyVersion,
@@ -60,7 +63,8 @@ export function createSegments(options: Options) {
     intervalMs = 10000,
   } = options;
   check(
-    format(version) &&
+    typeof persistTail === 'boolean' &&
+      format(version) &&
       id(scope) &&
       valid(identityEpoch) &&
       id(policyVersion) &&
@@ -80,6 +84,7 @@ export function createSegments(options: Options) {
     state: 'new' | 'baseline' | 'recording' | 'drain' | 'gap' = 'new';
   let tree: Node[] | undefined;
   let top: number | undefined;
+  let surfaces: Surface[] | undefined;
   let batch: Event[] = [],
     size = 0,
     last = 0;
@@ -95,9 +100,11 @@ export function createSegments(options: Options) {
   function clear() {
     active = false;
     tree = undefined;
+    surfaces = undefined;
     raw = null;
     batch = [];
     queue.pending = [];
+    delete queue.draft;
   }
   function erase() {
     clear();
@@ -126,6 +133,7 @@ export function createSegments(options: Options) {
     } catch {
       state = 'gap';
       tree = undefined;
+      surfaces = undefined;
       batch = [];
       return;
     } finally {
@@ -139,18 +147,27 @@ export function createSegments(options: Options) {
   }
   function save(next: Queue) {
     const bytes = json(next);
-    check(bytes.length <= 1048576 && next.pending.length <= 32 && valid(next.next) && allowed());
+    check(
+      bytes.length <= 1048576 &&
+        next.pending.length + Number(!!next.draft) <= 32 &&
+        valid(next.next) &&
+        allowed(),
+    );
     check(writes.write(() => storage.replace(key, raw, bytes) === true) && allowed());
     raw = bytes;
     queue = next;
   }
-  function flush() {
-    if (!batch.length) return true;
+  function candidate(): Segment {
     check(batch.length >= 2 && state !== 'baseline' && state !== 'gap');
     const index = queue.next;
     const bytes = json({ version, recordingId, index, events: batch });
     check(bytes.length <= limit && queue.pending.length < 32);
-    const item = { index, bytes, sha256: digest(bytes) };
+    return { index, bytes, sha256: digest(bytes) };
+  }
+  function flush() {
+    if (!batch.length) return true;
+    const item = candidate();
+    const index = item.index;
     save({ key, next: index + 1, pending: [...queue.pending, item] });
     batch = [];
     size = 0;
@@ -181,15 +198,19 @@ export function createSegments(options: Options) {
             flush();
           if (!batch.length) {
             add({ timestamp: last, type: 4, data: { route: 'index' } });
-            if (e.type !== 2) add(snapshot(tree, last, top));
+            if (e.type !== 2) add(snapshot(tree, last, top, surfaces));
           }
         }
         if (e.type === 2) top = e.data.scrollTop;
         if (e.type === 3 && e.data.source === 1) top = e.data.scrollTop;
         tree = reduce(tree, e);
+        surfaces = advance(surfaces, e, tree);
         add(e);
         if (e.type === 4 && e.data.viewEnd) state = 'drain';
         if (state === 'drain' || batch.length >= batchSize + 2) flush();
+        // Keep the replaceable tail invisible to delivery until sealed. A
+        // restart promotes it once, with the same bytes and sequence number.
+        else if (persistTail && state === 'recording') save({ ...queue, draft: candidate() });
         return true;
       }) === true
     );
@@ -211,21 +232,23 @@ export function createSegments(options: Options) {
         q.pending.length <= 32 &&
         q.next >= q.pending.length,
     );
-    const pending = q.pending.map((item: Segment, i: number) => {
+    const restore = (item: Segment, expected: number): Segment => {
       const { index, bytes, sha256 } = item;
       check(
-        index === q.next - q.pending.length + i &&
-          typeof bytes === 'string' &&
-          bytes.length <= limit &&
-          digest(bytes) === sha256,
+        index === expected && typeof bytes === 'string' && bytes.length <= limit && digest(bytes) === sha256,
       );
       const file = decode(bytes, recordingId);
       check(file.version === version && file.index === index);
       return { index, bytes, sha256 };
-    });
-    const recovered = { key, next: q.next, pending };
+    };
+    const pending = q.pending.map((item: Segment, i: number) => restore(item, q.next - q.pending.length + i));
+    const recovered: Queue = { key, next: q.next, pending };
+    if (Object.prototype.hasOwnProperty.call(q, 'draft')) {
+      check(pending.length < 32 && valid(q.next + 1));
+      recovered.draft = restore(q.draft, q.next);
+    }
     check(json(recovered) === value);
-    queue = recovered;
+    queue = recovered.draft ? { key, next: q.next + 1, pending: [...pending, recovered.draft] } : recovered;
     raw = value;
     state = 'drain';
   });
@@ -257,7 +280,7 @@ export function createSegments(options: Options) {
           (status !== 'accepted' && status !== 'duplicate')
         )
           return false;
-        save({ key, next: queue.next, pending: queue.pending.slice(1) });
+        save({ ...queue, pending: queue.pending.slice(1) });
         return true;
       }) === true,
   };
