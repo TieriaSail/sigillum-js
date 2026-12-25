@@ -42,7 +42,7 @@ await buildViewer(dir, entry);
 const viewer = join(dir,'standalone.html');
 const modules = new Map([
   ['/s/observation.js',sdk],
-  ...['scripts/browser/joint-host.mjs','examples/offline/rollout.mjs'].map(path => ['/' + path,readFileSync(path)]),
+  ...['scripts/browser/joint-host.mjs','scripts/browser/business.mjs','examples/offline/rollout.mjs'].map(path => ['/' + path,readFileSync(path)]),
 ]);
 for (const file of execFileSync('tar',['-tzf',packed],{ encoding:'utf8' }).split('\n')) {
   const match = /^package\/dist\/((?:observation|chunk-[\w-]+)\.js)$/.exec(file);
@@ -197,7 +197,30 @@ async function verifyWechat(page) {
 const { default: playwright } = await import('playwright');
 const origin = 'https://example.invalid';
 const pageHTML = '<!doctype html><button>Refresh</button><main></main>';
-const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history','wechat-scenes','wechat-subpaths'];
+const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history','wechat-scenes','wechat-subpaths','business'];
+
+async function business(page, engine) {
+  const results = [];
+  for (const mode of ['none','logging','replay','both']) {
+    await page.goto(origin + '/');
+    results.push(await page.evaluate(async mode => {
+      const { checkout } = await import('/scripts/browser/business.mjs');
+      return checkout({ mode, document, request:path => fetch(path),
+        logging:['logging','both'].includes(mode) ? await import('/a/observation.js') : undefined,
+        replay:['replay','both'].includes(mode) ? await import('/s/observation.js') : undefined,
+        resource:() => new Promise(resolve => {
+          const image = new Image();
+          image.onload = () => resolve('unexpected');
+          image.onerror = () => resolve('image-error');
+          image.src = '/missing.png';
+        }),
+      });
+    },mode));
+  }
+  for (const row of results) assert.deepEqual(row.trace,results[0].trace);
+  assert.deepEqual(results.map(row => row.hitMs),[null,null,null,6200]);
+  writeFileSync(join(dir,engine + '-business.json'),JSON.stringify(results,null,2)+'\n');
+}
 
 async function host(page, order) {
   await page.goto(origin + '/');
@@ -309,6 +332,11 @@ for (const engine of engines) {
         const url = new URL(route.request().url());
         if (test === 'offline-viewer' && url.href === pathToFileURL(viewer).href) return route.continue();
         if (test !== 'offline-viewer' && url.origin === origin) {
+          if (test === 'business') {
+            if (url.pathname === '/offline') return route.abort('failed');
+            if (url.pathname === '/checkout') return route.fulfill({ status:503,body:'unavailable' });
+            if (url.pathname === '/missing.png') return route.fulfill({ status:404,body:'' });
+          }
           if (url.pathname === '/') return route.fulfill({ contentType:'text/html',body:pageHTML });
           if (modules.has(url.pathname)) return route.fulfill({ contentType:'text/javascript',body:modules.get(url.pathname) });
         }
@@ -321,6 +349,7 @@ for (const engine of engines) {
         else if (test === 'wechat-history') await verifyWechatHistory(page,engine);
         else if (test === 'wechat-scenes') await verifyScenes(page,engine);
         else if (test === 'wechat-subpaths') await verifyScenes(page,engine,true);
+        else if (test === 'business') await business(page,engine);
         else files = await host(page,test);
         assert.deepEqual(errors,[]);
         passed.push(test);

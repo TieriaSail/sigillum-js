@@ -28,7 +28,9 @@ import {
   SessionRecorder,
   getRecorder,
   isRecorderInitialized,
+  resetRecorder,
 } from './SessionRecorder';
+import { observeStatus, retain } from './recording/owners';
 import { isBrowser } from './compatibility';
 import type { SessionRecorderOptions, RecordingStatus } from './types';
 
@@ -93,24 +95,24 @@ export interface SigillumPluginOptions extends SessionRecorderOptions {
  * ```
  */
 export function createSigillumPlugin(options: SigillumPluginOptions) {
-  const { autoStart = true, ...recorderOptions } = options;
+  const { autoStart = true } = options;
 
   return {
     install(app: VueApp) {
       if (!isBrowser()) return;
 
-      const recorder = getRecorder(recorderOptions);
+      const recorder = getRecorder(options);
       app.provide(SIGILLUM_RECORDER_KEY, recorder);
 
-      if (autoStart) {
-        recorder.start();
-      }
-
-      // app 卸载时同步释放资源（destroy 不触发上传，避免 async 竞态）
-      const originalUnmount = app.unmount.bind(app);
-      app.unmount = () => {
-        recorder.destroy();
-        originalUnmount();
+      const release = retain(recorder, () => {
+        if (isRecorderInitialized() && getRecorder() === recorder) resetRecorder();
+        else recorder.destroy();
+      });
+      if (autoStart && recorder.getStatus() !== 'paused') recorder.start();
+      const unmount = app.unmount;
+      app.unmount = function (...args: []) {
+        try { return Reflect.apply(unmount, app, args); }
+        finally { try { release(); } catch { /* preserve the host unmount result */ } }
       };
     },
   };
@@ -170,7 +172,7 @@ export interface UseAutoRecordVueOptions {
  * 在 Vue 组件中自动管理录制生命周期
  *
  * - 组件挂载时自动开始录制（如果未在录制中）
- * - 组件卸载时自动停止录制
+ * - 最后一个使用方卸载时停止。安装了插件的应用持有录制器直到应用卸载
  * - 传入 `ref` 后 `status` 和 `sessionId` 变为响应式 Ref
  *
  * @param inject - Vue 的 inject 函数
@@ -227,29 +229,20 @@ export function useAutoRecord(
   const statusRef = refFn ? refFn<RecordingStatus>(recorder?.getStatus() || 'idle') : null;
   const sessionIdRef = refFn ? refFn<string>(recorder?.getSessionId() || '') : null;
 
-  let origOnStatusChange: any;
-  let didWrapOnStatusChange = false;
-  if (recorder && refFn && statusRef && sessionIdRef) {
-    didWrapOnStatusChange = true;
-    origOnStatusChange = (recorder as any).options?.onStatusChange;
-    (recorder as any).options.onStatusChange = (
-      newStatus: RecordingStatus,
-      prevStatus: RecordingStatus,
-    ) => {
-      statusRef.value = newStatus;
-      sessionIdRef.value = recorder!.getSessionId();
-      try { origOnStatusChange?.(newStatus, prevStatus); } catch { /* */ }
-    };
+  if (recorder) {
+    const current = recorder;
+    const release = retain(current);
+    const detach = statusRef && sessionIdRef
+      ? observeStatus(current, () => {
+          statusRef.value = current.getStatus();
+          sessionIdRef.value = current.getSessionId();
+        })
+      : undefined;
+    onUnmounted(() => {
+      detach?.();
+      release();
+    });
   }
-
-  onUnmounted(() => {
-    if (recorder && didWrapOnStatusChange && (recorder as any).options) {
-      (recorder as any).options.onStatusChange = origOnStatusChange;
-    }
-    if (recorder && (recorder.getStatus() === 'recording' || recorder.getStatus() === 'paused')) {
-      recorder.stop().catch(() => {});
-    }
-  });
 
   const result: Record<string, any> = {
     recorder,

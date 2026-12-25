@@ -9,6 +9,7 @@ import {
   getRecorder,
   isRecorderInitialized,
 } from './SessionRecorder';
+import { observeStatus, retain, releaseInitialHandler } from './recording/owners';
 import { isBrowser } from './compatibility';
 import type { SessionRecorderOptions, RecordingStatus, RecordingSummary, SessionMetadata, RouteChange } from './types';
 
@@ -58,6 +59,8 @@ export function useSessionRecorder(options?: SessionRecorderOptions) {
 
     if (optionsRef.current) {
       recorderRef.current = getRecorder(optionsRef.current);
+      // Only the creating hook owns this callback. Subscriptions use the latest props.
+      releaseInitialHandler(recorderRef.current);
       return recorderRef.current;
     }
 
@@ -73,21 +76,12 @@ export function useSessionRecorder(options?: SessionRecorderOptions) {
     setStatus(recorder.getStatus());
     setSessionIdState(recorder.getSessionId());
 
-    const origCallback = (recorder as any).options?.onStatusChange;
-    const wrappedOnStatusChange = (newStatus: RecordingStatus, prevStatus: RecordingStatus) => {
-      setStatus(newStatus);
+    return observeStatus(recorder, (previous, next, prev) => {
+      setStatus(recorder.getStatus());
       setSessionIdState(recorder.getSessionId());
-      try { optionsRef.current?.onStatusChange?.(newStatus, prevStatus); } catch { /* */ }
-    };
-
-    // 注入包装后的回调（通过内部 options 引用）
-    (recorder as any).options.onStatusChange = wrappedOnStatusChange;
-
-    return () => {
-      if ((recorder as any).options) {
-        (recorder as any).options.onStatusChange = origCallback;
-      }
-    };
+      const handler = optionsRef.current?.onStatusChange;
+      if (handler && handler !== previous) handler(next, prev);
+    });
   }, [getOrCreateRecorder]);
 
   const start = useCallback(() => {
@@ -177,7 +171,7 @@ export function useSessionRecorder(options?: SessionRecorderOptions) {
 
 /**
  * useAutoRecord Hook
- * 自动在组件挂载时开始录制，卸载时停止
+ * 自动在挂载时开始录制，最后一个自动录制组件卸载时停止
  *
  * @example
  * ```tsx
@@ -191,14 +185,15 @@ export function useSessionRecorder(options?: SessionRecorderOptions) {
  * ```
  */
 export function useAutoRecord(options: SessionRecorderOptions) {
-  const { start, stop, status, sessionId, addTag, identify } = useSessionRecorder(options);
+  const { getRecorder: current, status, sessionId, addTag, identify } = useSessionRecorder(options);
 
   useEffect(() => {
-    start();
-    return () => {
-      stop().catch(() => {});
-    };
-  }, [start, stop]);
+    const recorder = current();
+    if (!recorder) return;
+    const release = retain(recorder);
+    if (recorder.getStatus() !== 'paused') recorder.start();
+    return release;
+  }, [current]);
 
   return {
     /** 响应式状态 */

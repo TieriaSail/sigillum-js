@@ -557,3 +557,9 @@ index.dispose();
 只对 `unique` 或 `explicit` 返回 `seekMs`、`hitMs` 和不含终点的 `endMs`。区间按同运行实例、会话、发起访问和时钟代次匹配。默认回看五秒，最早到区间起点。重叠、时钟误差或未闭合区间均不自动跳转。宿主需要独立验证录像来源、权限和完整快照，限制播放范围。文件本身不具备真实性证明。
 
 源码目录执行 `npm run example:viewer`，打开 `examples/offline/dist/index.html`。双库模板见 `examples/offline/pair.mjs`，微信视觉实验仍仅限 `scripts/wechat`。
+
+### 多组件共用录制器
+
+同一 React 入口中的多个 `useSessionRecorder` 分别订阅状态，卸载只解除当前订阅。使用 `useAutoRecord` 时，最后一个自动录制组件卸载才停止。Vue 插件持有录制器直到最后一个关联应用和自动录制组件卸载。挂载新组件不会自动恢复手动暂停的录制。显式 stop、pause 和撤权对共享录制器生效。
+
+一个入口的单例采用首次初始化的上传和权限配置。不要同时用不同的单例入口启动同一个页面的录制。跨账号时先停录并按原权限处理存量，再重建实例。微信视觉开发入口仍单独验收。

@@ -589,3 +589,9 @@ When a recording spans visits, continue its playback offsets. Adjacent half-open
 Only `unique` or `explicit` matches provide `seekMs`, `hitMs` and exclusive `endMs`. Matching requires the same runtime, session, origin view and clock epoch. Five seconds of pre-roll are clamped to the interval. Overlaps, uncertain clocks and open intervals prevent automatic jumps. Files do not prove authenticity. Validate the authorized recording, bound playback and rebuild only from a trusted snapshot.
 
 Run `npm run example:viewer` in the checkout and open `examples/offline/dist/index.html`. See `examples/offline/pair.mjs` for a consumer example. The WeChat visual lab remains isolated under `scripts/wechat`.
+
+### Sharing a recorder across components
+
+Within one React entry, each `useSessionRecorder` subscription detaches independently. The last `useAutoRecord` owner stops automatic recording. A Vue plugin keeps its recorder until the last attached app and automatic component unmount. Mounting another owner does not resume a manual pause. Explicit pause, stop and revocation affect the shared recorder.
+
+The first initialization supplies the singleton's upload and permission settings. Use one recorder entry per page. Stop capture, handle retained data under its original permissions and create a fresh instance when changing accounts. WeChat visual subpaths remain in a separate development build.
