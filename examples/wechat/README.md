@@ -2,6 +2,8 @@
 
 仅用于经过授权的隔离工程。采用 [@arms/miniapp-replay 0.1.0](https://www.npmjs.com/package/@arms/miniapp-replay/v/0.1.0) 的构建、录制与播放方式。使用锁定的原始 npm 归档，保留许可与第三方声明。没有改动现有 SDK 导出、动作入口或 2.x API。
 
+[单包子路径的开发构建和接入示例](package/README.md)提供 Node 编译、小程序录制和浏览器回放三个独立入口。现有独立构建仍可按下文使用。
+
 ## 1. 构建
 
 在包含依赖的 Sigillum 仓库根目录执行。使用新的空临时目录。以下示例不上传数据。

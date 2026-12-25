@@ -15,9 +15,12 @@ export function boxes(second = false) {
 }
 
 export async function sample(folder, interrupt = false) {
-  const { templateMap, record, createSegments } = createRequire(import.meta.url)(
-    join(folder, 'miniapp/index.js'),
-  );
+  const api = createRequire(import.meta.url)(join(folder, 'miniapp/index.js'));
+  return sampleWith(api, interrupt);
+}
+
+// Also exercise the same recording scenario through an installed package.
+export async function sampleWith({ templateMap, record, createSegments }, interrupt = false) {
   const pages = [];
   for (let i = 0; i < 2; i++) {
     const recordingId = 'visit-' + i;

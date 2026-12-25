@@ -4,7 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
-import { join, resolve } from 'node:path';
+import { generate } from './arms/review.mjs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const lock = JSON.parse(readFileSync(new URL('./upstream.lock.json', import.meta.url)));
@@ -30,22 +31,21 @@ export function withVerifiedPackage(archive, use) {
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
 
+export function patchCompiler(root) {
+  const source = readFileSync(join(root, 'dist/compiler/index.js'), 'utf8');
+  assert.equal(source.split(original).length, 2, 'P01 no longer matches exactly once');
+  return source.replace(original, replacement);
+}
+
 export function compile(archive, project, output) {
   return withVerifiedPackage(archive, root => {
     const file = join(root, 'dist/compiler/index.js');
-    const source = readFileSync(file, 'utf8');
-    assert.equal(source.split(original).length, 2, 'P01 no longer matches exactly once');
-    const patched = source.replace(original, replacement);
+    const patched = patchCompiler(root);
     writeFileSync(file, patched);
-    const { generateTemplateMap, computeHash } = require(file);
-    const { templateMap, stats, warnings } = generateTemplateMap(resolve(project));
-    assert.ok(stats.pageCount > 0, 'No usable templates');
-    assert.equal(templateMap.hash, computeHash(templateMap.pages));
-    const map = JSON.stringify(templateMap) + '\n';
+    const { map, report: template } = generate(require(file), project);
     const report = {
       package: lock.package, version: lock.version, upstream: lock.sha256,
-      patch: 'P01', compilerSha256: digest(patched), templateHash: templateMap.hash,
-      mapSha256: digest(map), stats, coverage: warnings.length ? 'gap' : 'static-only', warnings,
+      patch: 'P01', compilerSha256: digest(patched), ...template,
     };
     mkdirSync(output); // Never replace a prior template set in place.
     writeFileSync(join(output, 'template-map.json'), map);

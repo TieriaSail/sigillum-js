@@ -2,11 +2,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { archive, engines, output, verify } from '../candidate.mjs';
 import { buildViewer } from '../../examples/offline/build.mjs';
+import { check as checkProfile } from '../wechat/package/check.mjs';
 import { prepare } from '../wechat/arms/prepare.mjs';
 import { sample as sceneSample } from '../../examples/wechat/surfaces/replay.mjs';
 import { historicalFile } from '../wechat/history/check.mjs';
@@ -76,11 +78,22 @@ const visits = await sceneSample(scene);
 writeFileSync(join(dir,'visits.json'),JSON.stringify(visits));
 writeFileSync(join(dir,'scene-build.json'),readFileSync(join(scene,'manifest.json')));
 
-async function verifyScenes(page,engine) {
+// Private consumer profile only. Keep the verified SDKs and existing scenes intact.
+const scratch = mkdtempSync(join(tmpdir(),'wechat-profile-'));
+try {
+  const profile = await checkProfile(upstream,join(scratch,'local'));
+  assert.equal(profile.evidence.base, sigillum.archiveHash);
+  assert.equal(profile.evidence.upstream, lock.sha256);
+  assert.deepEqual(profile.visits, visits);
+  modules.set('/profile.mjs',profile.player);
+  writeFileSync(join(dir,'wechat-profile.json'),JSON.stringify(profile.evidence,null,2)+'\n');
+} finally { rmSync(scratch,{recursive:true,force:true}); }
+
+async function verifyScenes(page,engine,profile=false) {
   await page.goto(origin+'/');
   const moments=[0,800,1600,2400,3200,4000,4500,4800,5000,5800,6600,7400,8200,9000,9500,7400,2400,800,0];
-  const trace = await page.evaluate(async ({visits,moments})=>{
-    const {createJourney}=await import('/wechat/index.mjs');
+  const trace = await page.evaluate(async ({visits,moments,profile})=>{
+    const {createJourney}=await import(profile?'/profile.mjs':'/wechat/index.mjs');
     const root=document.querySelector('main'), grant=new AbortController();
     const player=createJourney(root,visits,grant.signal);
     const frame=root.firstElementChild,doc=frame.contentDocument;
@@ -107,8 +120,8 @@ async function verifyScenes(page,engine) {
     grant.abort();
     if(root.children.length)throw Error('View still mounted');
     return result;
-  },{visits,moments});
-  writeFileSync(join(dir,engine+'-scene.json'),JSON.stringify(trace));
+  },{visits,moments,profile});
+  writeFileSync(join(dir,engine+(profile?'-profile.json':'-scene.json')),JSON.stringify(trace));
   assert.deepEqual(trace,moments.map(time=>{
     const second=time>=5000,t=time%5000,visit=Number(second);
     if(t>=4500)return [time,visit];
@@ -184,7 +197,7 @@ async function verifyWechat(page) {
 const { default: playwright } = await import('playwright');
 const origin = 'https://example.invalid';
 const pageHTML = '<!doctype html><button>Refresh</button><main></main>';
-const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history','wechat-scenes'];
+const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history','wechat-scenes','wechat-subpaths'];
 
 async function host(page, order) {
   await page.goto(origin + '/');
@@ -307,6 +320,7 @@ for (const engine of engines) {
         else if (test === 'wechat-replay') await verifyWechat(page);
         else if (test === 'wechat-history') await verifyWechatHistory(page,engine);
         else if (test === 'wechat-scenes') await verifyScenes(page,engine);
+        else if (test === 'wechat-subpaths') await verifyScenes(page,engine,true);
         else files = await host(page,test);
         assert.deepEqual(errors,[]);
         passed.push(test);

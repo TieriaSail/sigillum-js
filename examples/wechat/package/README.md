@@ -1,0 +1,90 @@
+# Sigillum 微信视觉子路径 · WeChat subpaths
+
+一个 `sigillum-js` 包，共用 SDK 版本、上游锁和维护流程。当前仅限本地私有开发构建。常规 npm 包保留原有八个入口，尚未开放这三个子路径。需要显式开启并在微信环境验收。不要将开发归档用于发布。
+
+| 入口 | 运行位置 | 公开方法 |
+|---|---|---|
+| `sigillum-js/wechat/compiler` | Node 构建机 | `compile(project, policy)` |
+| `sigillum-js/wechat/recorder` | 小程序 | `createRecorder(options)`、`createSegments(options)` |
+| `sigillum-js/wechat/player` | 回放页面 | `createPlayer(container, file, recordingId, signal)`、`createJourney(container, visits, signal)` |
+
+### 创建本地开发归档
+
+在 Sigillum 的集成分支根目录，使用 Node 22、npm 和 tar。常规验证通过后，用同一个上游归档创建开发构建。操作不会上传数据或覆盖原候选包。以下命令仅在测试目录安装。
+
+```sh
+npm ci
+npm run verify
+work=$(mktemp -d)
+npm pack @arms/miniapp-replay@0.1.0 --ignore-scripts --pack-destination "$work" --registry=https://registry.npmjs.org
+archive="$work/arms-miniapp-replay-0.1.0.tgz"
+node scripts/wechat/package/check.mjs "$archive" "$work/preview"
+mkdir "$work/app"
+cp examples/wechat/package/compile.mjs examples/wechat/package/record.cjs examples/wechat/package/play.mjs "$work/app/"
+root="$PWD/examples/wechat/surfaces"
+(
+  cd "$work/app"
+  printf '%s\n' '{"private":true}' > package.json
+  npm install --ignore-scripts "$work/preview/sigillum-js-wechat-preview.tgz"
+  node compile.mjs "$root/fixture" "$root/policy.json" plan.json
+)
+```
+
+文件名用于区分构建。安装后只使用 `sigillum-js` 这一包名。在已有工程中安装同名归档会替换该依赖的来源。使用单独测试工程，避免更改生产锁文件。
+
+### 构建时审核
+
+```js
+import { compile } from 'sigillum-js/wechat/compiler'
+const templateMap = compile(projectDirectory, approvedPolicy)
+```
+
+输入为可信的本地项目目录及逐页审核的策略。返回可以写入 JSON 的脱敏模板计划。原始 WXML、选择器和组件属性不会进入计划，获准字段名和条件仍保留在本地。仅在构建环境运行编译器。替换模板或字段时应重新审核并生成计划。小程序只加载随代码分发的可信计划。禁止从录像、网络响应或用户输入选择引擎、策略或模板计划。
+
+### 小程序录制
+
+```js
+import { createRecorder } from 'sigillum-js/wechat/recorder'
+import templateMap from './plan.json'
+
+const stop = createRecorder({
+  templateMap, version: 3,
+  permitted: () => grants.visual,
+  layoutPermitted: () => grants.layout,
+  scrollPermitted: () => grants.scroll,
+  componentsPermitted: () => grants.components,
+  emit: event => acceptedQueue.emit(event),
+})
+const started = stop.ready(() => page.data)
+```
+
+`grants`、`page` 和 `acceptedQueue` 由宿主提供。以上对应 surfaces 示例。其他模板按实际授权选择录像格式。导入时不启动录制。若启动失败，调用 stop()，保留业务路径。首次渲染后再开始采集。在业务更新完成后使用 stop.update(() => page.data)，或单独使用 stop.observe 观察自有的 setData。两者只选一种。布局通过 stop.measure() 申请一次性回调。用 stop.scrollView 和 stop.component 转发已批准的滚动与布尔值。
+
+队列可使用 createSegments，提供独立的存储授权、原子替换、摘要和回执。普通退出依次调用 stop.hide()、stop()、queue.flush()，检查失败，再执行 queue.dispose()。撤权时立即停录、queue.erase() 和销毁播放器，另行处理已导出副本。不要把事后过滤当作读取授权。
+
+录制端支持 CommonJS，也可以通过构建工具处理 ESM 导入。若小程序工具链不能解析子路径，先将 record.cjs 打包为面向小程序的 CommonJS 模块。不要深度导入 dist。类型检查建议显式列出项目需要的全局类型，避免自动载入无关的传递类型。空白 TypeScript 测试项目可用 `"types": []`。保留 strict，业务项目按需列入微信和 Node 类型。
+
+### 浏览器回放
+
+```js
+import { createJourney } from 'sigillum-js/wechat/player'
+
+const grant = new AbortController()
+const viewer = createJourney(container, approvedVisits, grant.signal)
+viewer?.seek(2400)
+viewer?.play()
+// 撤回查看权限
+grant.abort()
+```
+
+宿主先独立核对权限、归属、摘要和时间顺序。每次访问包含 recordingId 及按序排列的原始分段字符串 segments。只有最后一次访问允许中断。单段可使用 createPlayer。导入异常时拒绝挂载，保留业务页面。
+
+### 兼容与回退
+
+本地构建会增加安装归档体积。使用单独入口，避免将播放器和 Node 编译器引入小程序。先部署可读取 v1、v2、v3 的查看器，再启用新录像。停录并按原权限和版本排空持久化队列，保留历史读取器，然后移除微信视觉入口的引用并恢复原依赖。使用原有 `sigillum-js/miniapp` 入口的动作录制无需改变。
+
+### English
+
+The private build adds three explicit subpaths to the same SDK. The public package does not expose them yet. Build and check it with the commands above in a trusted checkout. Install the tarball only in an isolated test project. Generate a reviewed, local JSON plan in Node, pass it to createRecorder in the mini program, and load the separate player only in the replay UI. Never use recording data as a template or policy. ESM and CommonJS use the same recorder ownership checks.
+
+Grant access before reading data. Authorize storage separately. Stop capture, erase the queue and abort playback on withdrawal. Verify ownership and file integrity before playback. Keep readers available for all retained formats when rolling back. WeChat IDE and physical device validation are still outstanding.
