@@ -1,0 +1,4 @@
+#header { background-color: #08786c; border-radius: 16rpx; }
+#diagram { background-color: #e4edef; border-radius: 8px; }
+#movie { background-color: #163548; border-radius: 0px; }
+#location { background-color: #ffffff; border-radius: 3px; }

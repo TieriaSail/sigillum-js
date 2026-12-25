@@ -70,14 +70,15 @@ exports.createSegments = createSegments;
     join(node, 'index.cjs'),
     `'use strict';
 const backend = require('./upstream.cjs');
-const { generate, review } = require('./review.cjs');
+const { generate, review, compileStyles } = require('./review.cjs');
+exports.compileStyles = compileStyles;
 exports.compile = (project, policy) => {
   const { map, report } = generate(backend, project);
   return review(map, report, policy);
 };
 `,
   );
-  writeFileSync(join(node, 'index.mjs'), "export { compile } from './index.cjs';\n");
+  writeFileSync(join(node, 'index.mjs'), "export { compile, compileStyles } from './index.cjs';\n");
   await build({
     config: false,
     entry: Object.fromEntries(names.map((n) => [n, join(here, n + '.ts')])),

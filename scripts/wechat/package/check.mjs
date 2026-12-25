@@ -141,7 +141,7 @@ export function checkProfile(base, report, folder) {
     unpack(sdk, before);
     unpack(profile, after);
     const { unchanged, isolated, player } = isolation(before, after);
-    for (const name of ['compile.mjs', 'record.cjs', 'play.mjs'])
+    for (const name of ['compile.mjs', 'record.cjs', 'play.mjs', 'visits.mjs'])
       copyFileSync(join(fixtures, 'package', name), join(after, name));
     copyFileSync(join(here, 'consumer.mjs'), join(after, 'consumer.mjs'));
     const run = (...args) => execFileSync(process.execPath, args, { cwd: after, encoding: 'utf8' });
@@ -151,6 +151,9 @@ export function checkProfile(base, report, folder) {
       join(fixtures, 'surfaces/policy.json'),
       'plan.json',
     );
+    copyFileSync(join(here, 'native.mjs'), join(after, 'native.mjs'));
+    const native = JSON.parse(run('native.mjs', join(fixtures, 'package/native'), require.resolve('jsdom')));
+    assert.equal(native.length, 3);
     const visits = JSON.parse(run('consumer.mjs', fixtures, require.resolve('jsdom')));
     assert.deepEqual(
       visits.map((v) => v.segments.length),
@@ -189,8 +192,8 @@ createRecorder({ templateMap, permitted: () => false, emit: () => {} })();
       'ES2020',
       'mini.cts',
     );
-    const evidence = { ...report, unchanged, isolated, sample: hash(JSON.stringify(visits)) };
-    return { evidence, visits, player };
+    const evidence = { ...report, native: hash(JSON.stringify(native)), unchanged, isolated, sample: hash(JSON.stringify(visits)) };
+    return { evidence, visits, player, native };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

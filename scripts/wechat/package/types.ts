@@ -18,3 +18,9 @@ if (raw) {
 createRecorder({ templateMap, emit() {} });
 // @ts-expect-error raw events are not approved recording segments
 createJourney(document.body, [{ recordingId: 'visit', segments: [{}] }], new AbortController().signal);
+
+import { compileStyles } from 'sigillum-js/wechat/compiler';
+const styles = compileStyles('', { page: 'index', flags: [] });
+stop.measureLayout(styles, 375, 0)?.(() => [{ left: 1, top: 5, width: 10, height: 10 }]);
+// @ts-expect-error arbitrary CSS cannot enter the recorder
+stop.measureLayout([{ tone: 'url', unit: 'px', radius: 8 }], 375);

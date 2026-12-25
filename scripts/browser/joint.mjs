@@ -79,12 +79,15 @@ writeFileSync(join(dir,'visits.json'),JSON.stringify(visits));
 writeFileSync(join(dir,'scene-build.json'),readFileSync(join(scene,'manifest.json')));
 
 // Private consumer profile only. Keep the verified SDKs and existing scenes intact.
+let nativeVisits;
 const scratch = mkdtempSync(join(tmpdir(),'wechat-profile-'));
 try {
   const profile = await checkProfile(upstream,join(scratch,'local'));
   assert.equal(profile.evidence.base, sigillum.archiveHash);
   assert.equal(profile.evidence.upstream, lock.sha256);
   assert.deepEqual(profile.visits, visits);
+  nativeVisits = profile.native;
+  writeFileSync(join(dir,'native-visits.json'),JSON.stringify(nativeVisits));
   modules.set('/profile.mjs',profile.player);
   writeFileSync(join(dir,'wechat-profile.json'),JSON.stringify(profile.evidence,null,2)+'\n');
 } finally { rmSync(scratch,{recursive:true,force:true}); }
@@ -197,7 +200,35 @@ async function verifyWechat(page) {
 const { default: playwright } = await import('playwright');
 const origin = 'https://example.invalid';
 const pageHTML = '<!doctype html><button>Refresh</button><main></main>';
-const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history','wechat-scenes','wechat-subpaths','business'];
+const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history','wechat-scenes','wechat-subpaths','business','wechat-layout'];
+
+async function layout(page, engine) {
+  await page.goto(origin+'/');
+  const actual = await page.evaluate(async visits => {
+    const {createJourney} = await import('/profile.mjs');
+    const root = document.querySelector('main');
+    const grant = new AbortController();
+    const player = createJourney(root,visits,grant.signal);
+    const frame = root.firstElementChild;
+    const doc = frame.contentDocument;
+    const trace = [];
+    for (const n of [0,1,2,1,0]) {
+      player.seek(1000*n+250);
+      await new Promise(resolve=>requestAnimationFrame(resolve));
+      const boxes = [...doc.querySelector('main').children];
+      if (doc.querySelector('canvas,map,video,[src],[href],script,object') || !player.status().complete)
+        throw Error('Unexpected native replay content');
+      trace.push([player.status().page, ...boxes.map(box=>box.dataset.tone),
+        frame.contentWindow.getComputedStyle(boxes[0]).borderTopLeftRadius,
+        boxes[0].getBoundingClientRect().top, boxes[1].getBoundingClientRect().height]);
+    }
+    grant.abort();
+    if (root.childElementCount) throw Error('Layout survived withdrawal');
+    return trace;
+  }, nativeVisits);
+  assert.deepEqual(actual,[0,1,2,1,0].map(n=>[n,'teal','mist','ink','paper',[8,10,11][n]+'px',50,90]));
+  writeFileSync(join(dir,engine+'-layout.json'),JSON.stringify(actual));
+}
 
 async function business(page, engine) {
   const results = [];
@@ -349,6 +380,7 @@ for (const engine of engines) {
         else if (test === 'wechat-history') await verifyWechatHistory(page,engine);
         else if (test === 'wechat-scenes') await verifyScenes(page,engine);
         else if (test === 'wechat-subpaths') await verifyScenes(page,engine,true);
+        else if (test === 'wechat-layout') await layout(page,engine);
         else if (test === 'business') await business(page,engine);
         else files = await host(page,test);
         assert.deepEqual(errors,[]);

@@ -88,3 +88,30 @@ grant.abort()
 The private build adds three explicit subpaths to the same SDK. The public package does not expose them yet. Build and check it with the commands above in a trusted checkout. Install the tarball only in an isolated test project. Generate a reviewed, local JSON plan in Node, pass it to createRecorder in the mini program, and load the separate player only in the replay UI. Never use recording data as a template or policy. ESM and CommonJS use the same recorder ownership checks.
 
 Grant access before reading data. Authorize storage separately. Stop capture, erase the queue and abort playback on withdrawal. Verify ownership and file integrity before playback. Keep readers available for all retained formats when rolling back. WeChat IDE and physical device validation are still outstanding.
+
+### 静态色板、原生占位和页面返回
+
+[测试模板](native/index.wxml)配合[策略](native/policy.json)和[样式文件](native/index.wxss)使用。每个顶层区域只允许一条静态 ID 规则，并且仅含 background-color 与 border-radius。使用示例中的四个精确色值。圆角为 0 到 128 的整数 px 或 rpx，换算后不得超过 128px。未知规则、选择器、重复项和外部引用均拒绝。编译时只输入该页审核过的样式子集，不读取线上样式。
+
+```js
+// 构建机
+import { compile, compileStyles } from 'sigillum-js/wechat/compiler'
+const plan = compile(project, policy)
+const tokens = compileStyles(reviewedWxss, policy)
+```
+
+```js
+// 小程序中，stop 是已 ready 的 v3 录制器。测量由宿主按审核顺序执行。
+const accept = stop.measureLayout(tokens, viewportWidth, pageScrollTop)
+if (accept) queryApprovedRects(rows => accept(() => rows))
+```
+
+宿主应检查返回节点及顺序，提供 left、top、width 和 height 四个数值。布局读取延迟到授权及当前测量有效性检查之后。数据更新、滚动、重新预约或卸载会使旧测量失效。拒绝授权时停止采集。无效几何或无效样式计划会标记缺口。不要传入录像中的样式或模板。
+
+标为 placeholder 的 canvas、video、map 仅保留区域几何及受限色板，不采集资源、地理数据、画面或业务属性。不能有子节点、动态 ID、条件、循环或自身显隐样式。自定义组件仍仅支持单独授权的布尔状态。动态列表按既有上限投影，超出上限需降级。
+
+[访问示例](visits.mjs)由宿主为每次 show 创建新授权、录制器、分段队列和唯一 recordingId，返回上页也创建新访问。onHide 和 onUnload 绑定该次访问的句柄，迟到回调无法关闭新访问。dispose 立即停录，不生成结束事件。撤权还要清除存储、已导出副本和播放界面。隔离演练见 [native.mjs](../../../scripts/wechat/package/native.mjs)。
+
+### Static styles and page returns
+
+Compile the reviewed ID-only WXSS subset with compileStyles. Reserve a measurement with stop.measureLayout after rendering. Supply rectangles in the reviewed order only while authorized. Native media, map and canvas surfaces remain empty boxes. Start a fresh recording ID on every show, including returns. Close only that visit's handle, erase retained files separately on withdrawal and keep untrusted input out of the template and style plans.

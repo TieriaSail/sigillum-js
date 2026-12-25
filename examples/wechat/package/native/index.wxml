@@ -1,0 +1,7 @@
+<view id="header">
+  <text wx:if="{{busy}}">Loading</text>
+  <view wx:for="{{cards}}"><text>{{item.title}}</text></view>
+</view>
+<canvas id="diagram" canvas-id="privateCanvas"/>
+<video id="movie" src="{{privateMedia}}"/>
+<map id="location" latitude="{{privateLat}}" longitude="{{privateLng}}"/>

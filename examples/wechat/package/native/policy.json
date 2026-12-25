@@ -1,0 +1,11 @@
+{
+  "page": "index",
+  "flags": ["busy"],
+  "listLengths": ["cards"],
+  "surfaces": [
+    { "id": "header", "kind": "view" },
+    { "id": "diagram", "kind": "placeholder", "tag": "canvas" },
+    { "id": "movie", "kind": "placeholder", "tag": "video" },
+    { "id": "location", "kind": "placeholder", "tag": "map" }
+  ]
+}

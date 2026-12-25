@@ -114,7 +114,12 @@ export function review(bytes, report, { page, flags, listLengths = [], groups = 
           !n.condition,
         'Unstable surface',
       );
-      if (s.kind === 'component') {
+      if (s.kind === 'placeholder') {
+        assert.ok(
+          ['canvas', 'video', 'map'].includes(s.tag) && n.tag === s.tag && !n.component && !n.children?.length,
+          'Expected reviewed opaque surface',
+        );
+      } else if (s.kind === 'component') {
         assert.ok(n.component && n.tag === s.tag && !n.children?.length, 'Expected reviewed component');
       } else {
         assert.ok(['view', 'scroll-view'].includes(s.kind) && n.tag === s.kind && !n.component);
@@ -133,7 +138,7 @@ export function review(bytes, report, { page, flags, listLengths = [], groups = 
       assert.ok(count <= 512, 'Template too large');
       if (node.type === 'text') return { type: 'text', segments: ['***'] };
       const slot = depth === 1 ? surfaces?.[position] : undefined;
-      if (slot?.kind === 'component') {
+      if (slot?.kind === 'component' || slot?.kind === 'placeholder') {
         // Do not execute or serialize the component, attributes, or slot data.
         for (const attrs of [node.attrs, node.dynamicAttrs])
           for (const key of Object.keys(attrs ?? {}))
@@ -217,7 +222,7 @@ export function review(bytes, report, { page, flags, listLengths = [], groups = 
     listLengths: [...listLengths],
     ...(surfaces
       ? {
-          surfaces: surfaces.map((s) => s.kind),
+          surfaces: surfaces.map((s) => s.kind === 'placeholder' ? 'view' : s.kind),
           groups: groups.map(({ field, child, maxGroups, maxItems }) => ({
             field,
             child,
@@ -233,4 +238,48 @@ export function review(bytes, report, { page, flags, listLengths = [], groups = 
       pages: { index: { template: tree, conditionRenders } },
     },
   };
+}
+
+// A reviewed ID-only subset, not a CSS interpreter. No text, selectors, paths
+// or raw declarations survive in the output. Reject partial matches.
+export function compileStyles(wxss, policy) {
+  const slots = policy.surfaces;
+  assert.ok(typeof wxss === 'string' && wxss.length <= 8192, 'Expected bounded static WXSS');
+  assert.ok(Array.isArray(slots) && slots.length > 0 && slots.length <= 16);
+  const ids = slots.map((s) => s.id);
+  assert.ok(ids.every(plain) && ids.length === new Set(ids).size);
+  const palette = new Map([
+    ['#ffffff', 'paper'],
+    ['#08786c', 'teal'],
+    ['#163548', 'ink'],
+    ['#e4edef', 'mist'],
+  ]);
+  const styles = new Map();
+  const rule = /#([a-zA-Z_][a-zA-Z0-9_]{0,63})\s*\{([^{}]*)\}/y;
+  let input = wxss.trim();
+  while (input) {
+    rule.lastIndex = 0;
+    const match = rule.exec(input);
+    assert.ok(match && ids.includes(match[1]) && !styles.has(match[1]), 'Unreviewed WXSS selector');
+    const style = {};
+    for (const part of match[2].trim().replace(/;$/, '').split(';')) {
+      const declaration = part.trim();
+      const color = /^background-color\s*:\s*(#[a-fA-F0-9]{6})$/.exec(declaration);
+      const radius = /^border-radius\s*:\s*(0|[1-9]\d{0,2})(r?px)$/.exec(declaration);
+      if (color) {
+        const tone = palette.get(color[1].toLowerCase());
+        assert.ok(tone && !style.tone, 'Unexpected color');
+        style.tone = tone;
+      } else {
+        assert.ok(radius && !style.unit && Number(radius[1]) <= 128, 'Unexpected WXSS declaration');
+        style.radius = Number(radius[1]);
+        style.unit = radius[2];
+      }
+    }
+    assert.ok(style.tone && style.unit, 'Expected tone and radius');
+    styles.set(match[1], style);
+    input = input.slice(rule.lastIndex).trimStart();
+  }
+  assert.equal(styles.size, ids.length, 'Missing style');
+  return ids.map((key) => styles.get(key));
 }

@@ -8,3 +8,4 @@ export type { Box } from '../arms/surface';
 export type RecorderOptions = Parameters<ReturnType<typeof bind>>[0];
 export type Recorder = ReturnType<ReturnType<typeof bind>>;
 export declare function createRecorder(options: RecorderOptions): Recorder;
+export type { SurfaceStyle } from '../arms/layout';

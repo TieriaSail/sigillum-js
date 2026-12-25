@@ -1,3 +1,4 @@
+import { resolveStyles, type Geometry, type Layout, type SurfaceStyle } from './layout';
 import { advance, detail, initial, type Box, type Surface, type Detail } from './surface';
 import { forwarding, replace } from '../recorder';
 import {
@@ -78,7 +79,7 @@ function capture(plan: Plan, read: () => unknown, live: () => boolean) {
   return values;
 }
 
-function initialLayout(rows: Box[], count: number, live: () => boolean) {
+function initialLayout(rows: readonly Geometry[], count: number, live: () => boolean, style?: Layout) {
   const take = (o: object, k: string) => {
     check(live());
     return Object.getOwnPropertyDescriptor(o, k)?.value;
@@ -86,20 +87,20 @@ function initialLayout(rows: Box[], count: number, live: () => boolean) {
   const nodes = Array.from({ length: count }, (_, i) => {
     const row = take(rows, String(i));
     check(row && typeof row === 'object');
-    function px(key: string) {
+    function px(key: string, delta = 0) {
       const value = take(row, key);
       check(Number.isFinite(value));
-      return Math.round(value);
+      return Math.round(value + delta);
     }
     return {
       selector: 's' + i,
       rect: {
         left: px('left'),
-        top: px('top'),
+        top: px('top', style?.pageTop),
         width: px('width'),
         height: px('height'),
-        radius: px('radius'),
-        tone: take(row, 'tone'),
+        radius: style ? style.tokens[i].radius : px('radius'),
+        tone: style ? style.tokens[i].tone : take(row, 'tone'),
       },
     };
   });
@@ -434,6 +435,38 @@ function start(
       if (owner?.actions?.() === true) queue({ time: clock(), action: type });
     });
   }
+  // Request after rendering. A newer request, data update, page scroll
+  // or disposal invalidates outstanding measurement callbacks.
+  function reserve<T extends Geometry>(styled?: () => Layout | undefined) {
+    let style: Layout | undefined;
+    let token = 0;
+    if (
+      version !== 3 ||
+      (state !== 'ready' && state !== 'loading') ||
+      !guard(() => {
+        token = ++revision;
+        if (styled) {
+          style = styled();
+          check(style && style.tokens.length === plan.surfaces!.length);
+        }
+      })
+    )
+      return;
+    return (read: () => readonly T[]) =>
+      token === revision &&
+      guard(() => {
+        const time = clock();
+        if (!live() || token !== revision) return;
+        revision++;
+        const rows = read();
+        const count = plan.surfaces!.length;
+        check(
+          live() && Array.isArray(rows) && Object.getOwnPropertyDescriptor(rows, 'length')?.value === count,
+        );
+        const nodes = initialLayout(rows, count, live, style);
+        if (live()) queue({ time, detail: { source: 5, pageRoute: 'index', nodes } });
+      });
+  }
   return Object.assign(() => end('closed'), {
     ready: (read: () => unknown) => ready(read),
     status: () => state,
@@ -461,33 +494,9 @@ function start(
         check(offset(top));
         if (live()) queue({ time, top });
       }),
-    // Request after rendering. A newer request, data update, page scroll
-    // or disposal invalidates outstanding measurement callbacks.
-    measure: () => {
-      let token = 0;
-      if (
-        version !== 3 ||
-        (state !== 'ready' && state !== 'loading') ||
-        !guard(() => {
-          token = ++revision;
-        })
-      )
-        return;
-      return (read: () => Box[]) =>
-        token === revision &&
-        guard(() => {
-          const time = clock();
-          if (!live() || token !== revision) return;
-          revision++;
-          const rows = read();
-          const count = plan.surfaces!.length;
-          check(
-            live() && Array.isArray(rows) && Object.getOwnPropertyDescriptor(rows, 'length')?.value === count,
-          );
-          const nodes = initialLayout(rows, count, live);
-          if (live()) queue({ time, detail: { source: 5, pageRoute: 'index', nodes } });
-        });
-    },
+    measure: () => reserve<Box>(),
+    measureLayout: (styles: readonly SurfaceStyle[], viewportWidth: number, pageTop = 0) =>
+      reserve<Geometry>(() => resolveStyles(styles, viewportWidth, pageTop)),
     scrollView: (slot: number, read: () => number) =>
       version === 3 &&
       guard(() => {
