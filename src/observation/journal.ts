@@ -1,6 +1,6 @@
 import { projectionJSON } from './projectionJSON';
 import { abortListener, revocableWrite } from './revocableWrite';
-import { actionTypes, maxActions } from './actions';
+import { captureActions, maxActions, type Projected } from './actions';
 import { SDK_VERSION } from '../version';
 import { counter, identifier, readRecordingLink, type RecordingLink } from './link';
 import { readRecording } from './reader';
@@ -40,7 +40,6 @@ type Queue = {
   closed: boolean;
   pending: Segment[];
 };
-type Projected = { type: string; timestamp: number; data: Record<string, never> };
 type Loaded = { raw: string | null; queue: Queue; nextSeq: number };
 type Verified = {
   bytes: string; sha256: string; firstSeq: number; count: number; start: number; end: number;
@@ -63,25 +62,6 @@ const digest = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{
 
 function advances(segments: number, events: number): boolean {
   return segments >= 0 && events >= segments && events <= segments * maxActions;
-}
-
-// Never request the target, text, coordinates, input, query string or arbitrary data.
-function project(events: unknown, live: () => boolean): Projected[] | undefined {
-  if (!Array.isArray(events) || !live()) return;
-  const length = Object.getOwnPropertyDescriptor(events, 'length')?.value;
-  if (!counter(length) || !length || length > maxActions) return;
-  const out: Projected[] = [];
-  for (let i = 0; i < length; i++) {
-    if (!live()) return;
-    const e = Object.getOwnPropertyDescriptor(events, String(i))?.value;
-    if (!live() || !e || typeof e !== 'object') return;
-    const type = Object.getOwnPropertyDescriptor(e, 'type')?.value;
-    if (!actionTypes.has(type) || !live()) return;
-    const timestamp = Object.getOwnPropertyDescriptor(e, 'timestamp')?.value;
-    if (!counter(timestamp) || (i && timestamp < out[i - 1].timestamp) || !live()) return;
-    out.push({ type, timestamp, data: {} });
-  }
-  return out;
 }
 
 /** Opt-in action-only path. It neither starts a legacy recorder nor reads Web DOM data. */
@@ -212,9 +192,12 @@ export class ActionJournal {
       } else {
         if (this.config.sha256(item.bytes) !== item.sha256 || !this.live() || previous !== this.cursor) return;
         const data = JSON.parse(item.bytes);
-        const events = project(data.recording?.events, () => this.live());
-        if (!events || readRecording(data).source !== 'miniapp' ||
-            this.encode(events, item.index, nextSeq, data.sdkVersion) !== item.bytes) return;
+        // V2 miniapp decoding already yields a fresh, strict action projection.
+        // Re-encode it once to check the journal identity and exact wire bytes.
+        const decoded = readRecording(data);
+        if (decoded.source !== 'miniapp' || decoded.schemaVersion !== 2 || !this.live()) return;
+        const { events } = decoded.recording as { events: Projected[] };
+        if (this.encode(events, item.index, nextSeq, data.sdkVersion) !== item.bytes) return;
         segment = { bytes: item.bytes, sha256: item.sha256, firstSeq: nextSeq, count: events.length,
           start: events[0].timestamp, end: events[events.length - 1].timestamp };
         if (verified && verified.size < 32) verified.set(item.index, segment);
@@ -254,7 +237,7 @@ export class ActionJournal {
       if (!state || state.queue.closed || state.queue.pending.length >= 32) return false;
       const list = read();
       if (!this.live()) return false;
-      const events = project(list, () => this.live());
+      const events = captureActions(list, () => this.live());
       if (!events || !counter(state.nextSeq + events.length)) return false;
       if (state.queue.lastTimestamp !== undefined && events[0].timestamp < state.queue.lastTimestamp) return false;
       const index = state.queue.firstIndex + state.queue.pending.length;

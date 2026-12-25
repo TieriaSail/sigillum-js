@@ -459,6 +459,8 @@ v2.0 为小程序环境（rrweb 无法工作）提供语义化用户行为追踪
 
 `sigillum-js/observation` 可独立使用。`readRecording(value, mapping?)` 读取兼容的历史数据和 v1、v2 信封。先检查 source 和 reason。`readLegacyChunks(rows)` 只读导入单个已获授权、从起点连续的 Web 缓存会话，不扫描或删除缓存。严格读取器拒绝未知引擎、缺段和有歧义的数字事件。
 
+请传入解码后的普通数据对象。v2 分片的事件数必须等于 `lastSeq - firstSeq + 1`。显式版本不受支持时，即使外层带有旧版 events 数组，也会停止解析。反馈定位要求录制数据本身包含页面 ID，只有反馈文件中的 `recordingId` 才能指定录像。
+
 在 3.x 源码根目录安装依赖后运行 `npm run example:observation`。它会构建本库并执行 `examples/observation.mjs`，只用本地模拟数据。`npm run verify` 还会从打包文件读取两种语言的示例，分别按 ESM 和 CommonJS 编译并执行。
 
 **从 2.x 接入。** 旧的 `detectRecordingSource` 和 `detectRecordingSourceWithReason` 仅按首事件推测来源。`ReplayRouter` 继续支持裸数据和 v1，自定义打包的 v1 Web 录像仍需配置原 `unpackFn`。Web 字段映射不处理动作数据。要拒绝有歧义的裸数据，先调用 `readRecording`，遇到 `source === null` 时停止并检查 `reason`。v2 信封始终严格校验。动作段的 sessionId 必须是 1–128 位字母、数字、点、下划线、冒号或连字符。读取后只保留会话标识、动作类型与时间，重新计算时间范围，丢弃额外元数据。SDK 3.x 与录像协议版本独立。可运行示例覆盖旧缓存导入、动作段持久化、重试与删除。下方 Web 代码在已获授权且文档加载完成后执行，调用方提供存储、撤权信号和唯一 ID。

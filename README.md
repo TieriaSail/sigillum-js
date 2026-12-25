@@ -464,6 +464,12 @@ accepts supported historical recordings and v1/v2 envelopes. Check `source` and
 cache session with a contiguous prefix. It never scans or deletes cache entries.
 The strict reader rejects unknown engines, ambiguous numeric streams and gaps.
 
+Pass decoded data with its own fields. A v2 segment must contain exactly
+`lastSeq - firstSeq + 1` events. An explicit unsupported version stops routing,
+even when the input also has a legacy events array. The feedback index needs a
+view from the recording itself. Only an explicit `recordingId` in the feedback
+file selects a recording by ID.
+
 With dependencies installed in the 3.x checkout, run `npm run example:observation`. This builds the SDK and runs `examples/observation.mjs` with local fixtures. `npm run verify` also compiles and executes both translated examples from the packed archive as ESM and CommonJS.
 
 **From 2.x.** The legacy `detectRecordingSource` and `detectRecordingSourceWithReason` infer a source from the first event. `ReplayRouter` keeps raw and v1 behavior, including a matching `unpackFn` for packed Web recordings. Web aliases do not apply to actions. To reject ambiguous raw data, call `readRecording` first and stop on `source === null` to inspect `reason`. The router validates v2 envelopes strictly. Use 1–128 ASCII letters, digits, dots, underscores, colons or hyphens for the action session ID. The reader keeps the session ID, action types and timestamps, derives the time range and discards extra metadata. Recording versions are independent of SDK versions. The runnable example covers legacy cache import, action persistence, retries and erasure. Run the Web function below after consent and page load, with your storage, revocation signal and unique ID.

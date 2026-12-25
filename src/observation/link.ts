@@ -35,7 +35,7 @@ export function readRecordingLink(value: unknown): RecordingLink | undefined {
         !counter(elapsedMs) || !counter(clockEpoch) || typeof sampleRate !== 'number' ||
         !(sampleRate >= 0 && sampleRate <= 1) || (clockQuality !== 'monotonic' &&
           clockQuality !== 'estimated' && clockQuality !== 'discontinuous')) return;
-    const refs: Record<string, string> = {};
+    const refs: Record<string, string> = Object.create(null);
     for (const key of ['viewId', 'actionId', 'resourceId', 'observedViewId']) {
       const prop = Object.getOwnPropertyDescriptor(value, key);
       if (!prop) continue;
@@ -46,4 +46,9 @@ export function readRecordingLink(value: unknown): RecordingLink | undefined {
     return Object.freeze({ version: 1 as const, scope, sessionId, runtimeId, policyVersion,
       identityEpoch, occurredAtMs, elapsedMs, clockEpoch, clockQuality, sampleRate, ...refs });
   } catch { return; }
+}
+
+// Only call on a projected link. Optional identifiers never come from prototypes.
+export function hasView(link?: RecordingLink): link is RecordingLink & { viewId: string } {
+  return !!link && Object.prototype.hasOwnProperty.call(link, 'viewId');
 }

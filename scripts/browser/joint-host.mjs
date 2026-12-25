@@ -4,6 +4,41 @@ function expect(value, step) {
   if (!value) throw Error('Host check failed at ' + step);
 }
 
+// Both packages own an independent reader. Exercise the same wire values
+// through their published entry points, including a changing adapter.
+function checkLinks(logging, replay, boundary) {
+  const base = { ...boundary, version:1, sessionId:'s', runtimeId:'r', occurredAtMs:8,
+    elapsedMs:4, clockEpoch:0, sampleRate:1, clockQuality:'monotonic' };
+  const vectors = [
+    [base, true],
+    [{ ...base, resourceId:'r1', observedViewId:'v2', viewId:'v1' }, true],
+    [{ ...base, sampleRate:0, clockQuality:'discontinuous' }, true],
+    [{ ...base, observedViewId:'v2' }, false],
+    [{ ...base, actionId:undefined }, false],
+    [{ ...base, clockEpoch:0.5 }, false],
+    [{ ...base, sessionId:'' }, false],
+    [{ ...base, sampleRate:NaN }, false],
+    [Object.create(base), false],
+    [Object.defineProperty({ ...base }, 'viewId', { get() { throw Error('unexpected getter'); } }), false],
+  ];
+  for (const read of [logging.readLink, replay.readRecordingLink]) {
+    for (const [input, valid] of vectors) {
+      const parsed = read(input);
+      expect(!!parsed === valid, 'link validity');
+      if (valid) expect(Object.isFrozen(parsed) && Object.keys(input).length === Object.keys(parsed).length &&
+        Object.keys(input).every(key => input[key] === parsed[key]), 'link projection');
+    }
+    let reads = 0;
+    const adapter = new Proxy({ ...base, viewId:'v1' }, {
+      getOwnPropertyDescriptor(target, key) {
+        if (key === 'viewId' && ++reads > 1) return;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    expect(read(adapter)?.viewId === 'v1' && reads === 1, 'single view descriptor');
+  }
+}
+
 // Exercise the packed entry points with deterministic host deliveries and a real DOM.
 function checkBoundaries(logging, replay, document, boundary) {
   let reads = 0;
@@ -141,6 +176,7 @@ function checkMissingVisit(logging, replay, boundary) {
 export function start(logging, replay, document) {
   let time = 0, serial = 0, permitted = true;
   const boundary = { scope:'demo', identityEpoch:1, policyVersion:'p1' };
+  checkLinks(logging, replay, boundary);
   checkBoundaries(logging,replay,document,boundary);
   checkMissingVisit(logging,replay,boundary);
   let duringId;

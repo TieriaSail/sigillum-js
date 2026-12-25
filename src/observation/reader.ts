@@ -1,4 +1,4 @@
-import { maxActions, readActions } from './actions';
+import { maxActions, readActions, type EventStream } from './actions';
 import { FieldMapper } from '../FieldMapper';
 import type { FieldMapping } from '../types';
 import { field } from './fields';
@@ -48,68 +48,81 @@ export function readForProjection(data: unknown): RecordingRead {
 function decodeRecording(data: unknown, mapping: FieldMapping[] | undefined, project: boolean): RecordingRead {
   try {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return fail('Invalid recording');
-    const h = data as Record<string, unknown>;
-    const explicit = 'sigillum' in h || 'schemaVersion' in h;
-    const own = (key: string) => {
-      const prop = Object.getOwnPropertyDescriptor(h, key);
-      return !!prop && 'value' in prop;
-    };
-    if (explicit && !own('schemaVersion')) return fail('Unreadable recording');
-    const version = explicit ? h.schemaVersion : null;
-    let link: RecordingLink | undefined;
-    if (explicit) {
-      if (!['sigillum', 'source', 'sdkVersion', 'exportedAt', 'recording'].every(own))
-        return fail('Invalid recording header');
-      if (h.sigillum !== true || (version !== 1 && version !== 2)) return fail('Unsupported recording version');
-      if (h.source !== 'web' && h.source !== 'miniapp') return fail('Invalid recording source');
-      if (!identifier(h.sdkVersion) || !counter(h.exportedAt)) return fail('Invalid recording header');
+    const schema = Object.getOwnPropertyDescriptor(data, 'schemaVersion');
+    const marker = Object.getOwnPropertyDescriptor(data, 'sigillum');
+    if (!schema && !marker && !('sigillum' in data) && !('schemaVersion' in data)) {
+      return readHistorical(data, mapping);
     }
-    const payload = explicit ? h.recording : h;
+    if (!schema || !('value' in schema)) return fail('Unreadable recording');
+    if (!marker || !('value' in marker)) return fail('Invalid recording header');
+    const version = schema.value;
+    if (marker.value !== true || (version !== 1 && version !== 2)) return fail('Unsupported recording version');
+    const source = field(data, 'source');
+    if (source !== 'web' && source !== 'miniapp') return fail('Invalid recording source');
+    if (!identifier(field(data, 'sdkVersion')) || !counter(field(data, 'exportedAt')))
+      return fail('Invalid recording header');
+    const payload = field(data, 'recording');
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return fail('Invalid recording payload');
-    if (version === 2) {
-      if (!['engine', 'engineVersion', 'recordingId', 'policyVersion', 'index',
-        'firstSeq', 'lastSeq', 'integrity'].every(own) || ('link' in h && !own('link')))
-        return fail('Invalid segment header');
-      if (h.engine !== (h.source === 'web' ? 'rrweb' : 'actions') || 'templateHash' in h ||
-          !identifier(h.engineVersion) || !(h.source === 'web' ? /^2(?:[.]\d+){0,2}$/ : /^1(?:[.]\d+){0,2}$/)
-            .test(h.engineVersion)) return fail('Unsupported recording engine');
-      if (!identifier(h.recordingId) || !identifier(h.policyVersion) || !counter(h.index) ||
-          !counter(h.firstSeq) || !counter(h.lastSeq) || h.lastSeq < h.firstSeq ||
-          (h.integrity !== 'complete' && h.integrity !== 'gap')) return fail('Invalid segment header');
-      // Complete streams start at sequence zero. Every preceding segment
-      // contributes at least one event, independent of the recording engine.
-      if (h.firstSeq < h.index || (h.index === 0 && h.firstSeq !== 0)) return fail('Invalid segment offset');
-      if (h.integrity === 'gap') return fail('Recording has a gap');
-      const events = Object.getOwnPropertyDescriptor(payload, 'events')?.value;
-      if (!Array.isArray(events) || events.length !== h.lastSeq - h.firstSeq + 1) return fail('Invalid segment range');
-      if ('link' in h) {
-        link = readRecordingLink(h.link);
-        if (!link || h.policyVersion !== link.policyVersion) return fail('Invalid recording link');
-      }
-      if (h.engine === 'actions') {
-        // Sequence numbers start at zero and every earlier action segment
-        // accounts for at least one and at most maxActions events.
-        if (h.firstSeq > h.index * maxActions) return fail('Invalid action offset');
-        const recording = readActions(payload, events);
-        if (!recording) return fail('Invalid action projection');
-        return { source: 'miniapp', schemaVersion: 2, recording, ...(link ? { link } : {}) };
-      }
-      // In a segment identity tuple, JSON encodes both absent and null as null.
-      const sessionId = field(payload, 'sessionId');
-      if (sessionId !== undefined && (typeof sessionId !== 'string' || !sessionId))
-        return fail('Invalid Web session');
-    }
-    const recording = version !== 2 && mapping?.length
-      ? new FieldMapper(mapping).fromServer(payload) : payload;
-    const result = detectStream(recording, project && version === 2 && h.engine === 'rrweb');
-    if (!result.source) return fail(result.reason);
-    if (result.source === 'miniapp') {
-      const sessionId = field(recording, 'sessionId');
-      if (typeof sessionId !== 'string' || !sessionId) return fail('Missing action session');
-    }
-    if (explicit && result.source !== h.source) return fail('Recording source mismatch');
-    return { source: result.source, schemaVersion: version as number | null, recording, ...(link ? { link } : {}) };
+    return version === 2 ? readSegment(data, source, payload, project) : readHistorical(payload, mapping, source);
   } catch { return fail('Unreadable recording'); }
+}
+
+// Field aliases and first-generation action names belong only to historical inputs.
+function readHistorical(payload: object, mapping?: FieldMapping[], expected?: SigillumRecordingSource): RecordingRead {
+  const recording = mapping?.length ? new FieldMapper(mapping).fromServer(payload) : payload;
+  const stream = readStream(recording);
+  if (!stream) return fail('Missing events');
+  const result = detectStream(recording, stream, false);
+  if (!result.source) return fail(result.reason);
+  if (result.source === 'miniapp' && (typeof stream.sessionId !== 'string' || !stream.sessionId))
+    return fail('Missing action session');
+  if (expected && result.source !== expected) return fail('Recording source mismatch');
+  return { source: result.source, schemaVersion: expected ? 1 : null, recording };
+}
+
+// Keep the event reference and the checked count together through routing.
+function readStream(payload: object): EventStream | undefined {
+  const events = field(payload, 'events');
+  if (!Array.isArray(events)) return;
+  const count = field(events, 'length');
+  if (!counter(count) || !count) return;
+  return { events, count, sessionId: field(payload, 'sessionId') as unknown };
+}
+
+function readSegment(header: object, source: SigillumRecordingSource, payload: object, project: boolean): RecordingRead {
+  const engine = field(header, 'engine'), version = field(header, 'engineVersion');
+  const web = source === 'web';
+  const visual = Object.prototype.hasOwnProperty.call(header, 'templateHash') || 'templateHash' in header;
+  if (engine !== (web ? 'rrweb' : 'actions') || visual || !identifier(version) ||
+      !(web ? /^2(?:[.]\d+){0,2}$/ : /^1(?:[.]\d+){0,2}$/).test(version)) return fail('Unsupported recording engine');
+  const policy = field(header, 'policyVersion'), integrity = field(header, 'integrity');
+  const index = field(header, 'index'), first = field(header, 'firstSeq'), last = field(header, 'lastSeq');
+  if (!identifier(field(header, 'recordingId')) || !identifier(policy) || !counter(index) ||
+      !counter(first) || !counter(last) || last < first ||
+      (integrity !== 'complete' && integrity !== 'gap')) return fail('Invalid segment header');
+  // Each preceding segment contributes at least one event. Actions have an upper bound too.
+  if (first < index || (index === 0 && first !== 0)) return fail('Invalid segment offset');
+  if (integrity === 'gap') return fail('Recording has a gap');
+  const stream = readStream(payload);
+  if (!stream || stream.count !== last - first + 1) return fail('Invalid segment range');
+  const prop = Object.getOwnPropertyDescriptor(header, 'link');
+  let link: RecordingLink | undefined;
+  if (prop || 'link' in header) {
+    link = readRecordingLink(prop?.value);
+    if (!link || policy !== link.policyVersion) return fail('Invalid recording link');
+  }
+  if (!web) {
+    if (first > index * maxActions) return fail('Invalid action offset');
+    const recording = readActions(stream);
+    if (!recording) return fail('Invalid action projection');
+    return { source, schemaVersion: 2, recording, ...(link ? { link } : {}) };
+  }
+  const { sessionId } = stream;
+  if (sessionId !== undefined && (typeof sessionId !== 'string' || !sessionId)) return fail('Invalid Web session');
+  const result = detectStream(payload, stream, project);
+  if (!result.source) return fail(result.reason);
+  if (result.source !== source) return fail('Recording source mismatch');
+  return { source, schemaVersion: 2, recording: payload, ...(link ? { link } : {}) };
 }
 
 const actionTypes = new Set<string>([
@@ -130,19 +143,18 @@ function asset(data: object): boolean {
 }
 
 // Keep the 2.x public first-event helper separate from strict routing.
-function detectStream(raw: object, projection: boolean): DetectResult {
-  const events = field(raw, 'events');
-  if (!Array.isArray(events) || !events.length) return { source: null, reason: 'Missing events' };
-  const actions = typeof field(field(events, '0'), 'type') === 'string';
-  const sessionId = field(raw, 'sessionId');
+function detectStream(raw: object, stream: EventStream, projection: boolean): DetectResult {
+  const { events, count, sessionId } = stream;
+  let actions = false;
   const start = field(raw, 'startTime'), end = field(raw, 'endTime');
   const historical = typeof sessionId === 'string' && !!sessionId &&
     Number.isFinite(start) && Number.isFinite(end) && end >= start && field(raw, 'duration') === end - start;
   let webMarker = false, interaction = false;
   let previous = 0;
-  for (let i = 0; i < events.length; i++) {
+  for (let i = 0; i < count; i++) {
     const event = field(events, String(i));
     const type = field(event, 'type'), data = field(event, 'data');
+    if (i === 0) actions = typeof type === 'string';
     const timestamp = field(event, 'timestamp');
     if (!counter(timestamp) || timestamp < previous || !data || typeof data !== 'object' || Array.isArray(data)) {
       return { source: null, reason: 'Malformed event' };
@@ -154,7 +166,10 @@ function detectStream(raw: object, projection: boolean): DetectResult {
       if (!counter(type) || type > 7 || (type === 7 && !asset(data))) {
         return { source: null, reason: 'Unknown or mixed numeric stream' };
       }
-      if (type === 3 && counter(field(data, 'source')) && field(data, 'source') <= 16) interaction = true;
+      if (type === 3) {
+        const source = field(data, 'source');
+        if (counter(source) && source <= 16) interaction = true;
+      }
       if ((type === 4 && (typeof field(data, 'href') === 'string' || historical)) ||
           (type === 2 && Number.isInteger(field(field(data, 'node'), 'id')))) webMarker = true;
     }

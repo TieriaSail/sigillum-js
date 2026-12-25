@@ -1,5 +1,5 @@
 import { projectionJSON } from './projectionJSON';
-import { counter, identifier, readRecordingLink, type RecordingLink } from './link';
+import { counter, hasView, identifier, readRecordingLink, type RecordingLink } from './link';
 
 export interface RecordingAccess {
   allowed(): boolean;
@@ -20,7 +20,7 @@ export function sameSession(a: RecordingLink, b: RecordingLink) {
 }
 
 export function continuous(a: RecordingLink, b: RecordingLink) {
-  return sameSession(a, b) && !!a.viewId && a.viewId === b.viewId && a.clockEpoch === b.clockEpoch &&
+  return sameSession(a, b) && hasView(a) && hasView(b) && a.viewId === b.viewId && a.clockEpoch === b.clockEpoch &&
     a.elapsedMs < b.elapsedMs && a.clockQuality !== 'discontinuous' && b.clockQuality !== 'discontinuous';
 }
 
@@ -128,7 +128,7 @@ export function createRecordingIndex(access: RecordingAccess) {
       const start = current();
       if (active !== lease) return;
       // A start between views or during a nested read is also a lost range.
-      if (!start?.viewId) { gaps++; return; }
+      if (!hasView(start)) { gaps++; return; }
       pending++;
       return active.span({ recordingId, start, startMs });
     },

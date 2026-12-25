@@ -12,6 +12,15 @@ assert.equal(readRecording(partial).source, null);
 const row = { sessionId: 'old', cacheChunkIndex: 0, startTime: 0, updatedAt: 2,
   events: [{ type: 4, timestamp: 1, data: { href: 'about:blank' } }] };
 assert.equal(readLegacyChunks([row]).source, 'web');
+// Check the declared range before routing. A malformed segment cannot fall back to raw events.
+// 先校验声明的范围，错误分片不能退回裸事件模式。
+const part = { sigillum: true, schemaVersion: 2, source: 'web', engine: 'rrweb',
+  engineVersion: '2', sdkVersion: '3', exportedAt: 2, recordingId: 'rec',
+  policyVersion: 'p', integrity: 'complete', index: 0, firstSeq: 0, lastSeq: 0,
+  recording: { events: row.events } };
+assert.equal(readRecording(part).source, 'web');
+assert.equal(readRecording({ ...part, lastSeq: 1, events: row.events }).source, null);
+assert.equal(readRecording({ ...part, schemaVersion: 3, events: row.events }).source, null);
 // Preserve the recorder's guard on both sides of a pause. Synthetic data only.
 const guard = { sessionId: 'old', token: 'a'.repeat(32) };
 const first = { ...row, recoveryGuard: guard };

@@ -1,4 +1,4 @@
-import { counter, identifier, readRecordingLink, type RecordingLink } from './link';
+import { counter, hasView, identifier, readRecordingLink, type RecordingLink } from './link';
 import { continuous, sameSession, type RecordingInterval } from './intervals';
 
 export interface LookupAccess {
@@ -17,16 +17,21 @@ export type FeedbackLookup =
   | { state: 'explicit' | 'unique'; link: RecordingLink; recordingId: string;
       seekMs: number; hitMs: number; endMs: number };
 
+// The input is JSON. Only fields present in the imported file are evidence.
+function own(row: object, key: string) {
+  return Object.getOwnPropertyDescriptor(row, key)?.value;
+}
+
 function parse(text: string, kind: string) {
   if (typeof text !== 'string' || text.length > 524288) throw Error();
   const data = JSON.parse(text);
-  if (data?.version !== 1 || data.kind !== kind) throw Error();
+  if (own(data, 'version') !== 1 || own(data, 'kind') !== kind) throw Error();
   return data;
 }
 
 function readInterval(raw: RecordingInterval): RecordingInterval {
-  const { recordingId, startMs, endMs } = raw;
-  const start = readRecordingLink(raw.start), end = readRecordingLink(raw.end);
+  const recordingId = own(raw, 'recordingId'), startMs = own(raw, 'startMs'), endMs = own(raw, 'endMs');
+  const start = readRecordingLink(own(raw, 'start')), end = readRecordingLink(own(raw, 'end'));
   if (!identifier(recordingId) || !counter(startMs) || !counter(endMs) || endMs <= startMs ||
       !start || !end || !continuous(start, end)) throw Error();
   return { recordingId, start, end, startMs, endMs };
@@ -40,17 +45,18 @@ export function locateFeedback(id: string, feedback: string | undefined, recordi
     if (!identifier(id)) return { state: 'invalid' };
     if (access.feedbackAllowed() !== true) return denied;
     if (feedback === undefined) return { state: 'no-feedback' };
-    const { points } = parse(feedback, 'feedback');
+    const points = own(parse(feedback, 'feedback'), 'points');
     if (!Array.isArray(points) || points.length > 128) return { state: 'invalid' };
     const ids = new Set<string>();
     let link: RecordingLink | undefined;
     let target: string | undefined;
     for (const point of points) {
-      const origin = readRecordingLink(point.link);
-      if (!identifier(point.id) || ids.has(point.id) || !origin?.viewId ||
-          (point.recordingId !== undefined && !identifier(point.recordingId))) return { state: 'invalid' };
-      ids.add(point.id);
-      if (point.id === id) { link = origin; target = point.recordingId; }
+      const origin = readRecordingLink(own(point, 'link'));
+      const key = own(point, 'id'), recordingId = own(point, 'recordingId');
+      if (!identifier(key) || ids.has(key) || !hasView(origin) ||
+          (recordingId !== undefined && !identifier(recordingId))) return { state: 'invalid' };
+      ids.add(key);
+      if (key === id) { link = origin; target = recordingId; }
     }
     if (!link) return { state: 'missing' };
     const origin = link;
@@ -58,7 +64,8 @@ export function locateFeedback(id: string, feedback: string | undefined, recordi
       origin.policyVersion === access.policyVersion;
     if (!sameOwner()) return denied;
     if (recordings === undefined) return { state: 'feedback-only', link };
-    const { intervals, gaps } = parse(recordings, 'recordings');
+    const file = parse(recordings, 'recordings');
+    const intervals = own(file, 'intervals'), gaps = own(file, 'gaps');
     if (!counter(gaps) || !Array.isArray(intervals) || intervals.length > 128) return { state: 'invalid' };
     const ranges: RecordingInterval[] = [];
     const matches: RecordingInterval[] = [];
