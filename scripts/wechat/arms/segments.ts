@@ -29,7 +29,7 @@ type Ack = {
 };
 type Options = {
   version?: Version;
-  persistTail?: boolean;
+  persistTail?: boolean | { maxEvents: number; maxIntervalMs: number };
   scope: string;
   identityEpoch: number;
   policyVersion: string;
@@ -63,7 +63,16 @@ export function createSegments(options: Options) {
     intervalMs = 10000,
   } = options;
   check(
-    typeof persistTail === 'boolean' &&
+    typeof persistTail === 'boolean' ||
+      (persistTail !== null && typeof persistTail === 'object' && !Array.isArray(persistTail)),
+  );
+  const { maxEvents, maxIntervalMs } =
+    typeof persistTail === 'boolean' ? { maxEvents: 1, maxIntervalMs: 1 } : persistTail;
+  check(
+    valid(maxEvents) &&
+      maxEvents > 0 &&
+      valid(maxIntervalMs) &&
+      maxIntervalMs > 0 &&
       format(version) &&
       id(scope) &&
       valid(identityEpoch) &&
@@ -88,6 +97,8 @@ export function createSegments(options: Options) {
   let batch: Event[] = [],
     size = 0,
     last = 0;
+  let draftLength = 0,
+    draftTime = 0;
   const writes = revocableWrite(() => {
     try {
       const old = storage.read(key);
@@ -210,7 +221,18 @@ export function createSegments(options: Options) {
         if (state === 'drain' || batch.length >= batchSize + 2) flush();
         // Keep the replaceable tail invisible to delivery until sealed. A
         // restart promotes it once, with the same bytes and sequence number.
-        else if (persistTail && state === 'recording') save({ ...queue, draft: candidate() });
+        // No background timer. The first complete snapshot of each segment is
+        // durable immediately. Acknowledging an older segment does not reset
+        // either threshold, and flush always includes every buffered event.
+        else if (
+          persistTail &&
+          state === 'recording' &&
+          (!queue.draft || batch.length - draftLength >= maxEvents || last - draftTime >= maxIntervalMs)
+        ) {
+          save({ ...queue, draft: candidate() });
+          draftLength = batch.length;
+          draftTime = last;
+        }
         return true;
       }) === true
     );

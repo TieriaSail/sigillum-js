@@ -46,7 +46,18 @@ stop.ready(() => page.data)
 
 ## 中断与切页
 
-`persistTail` 默认关闭。开启后，从首帧开始每个有效事件同步替换队列内尚未封段的草稿，增加序列化与存储成本。草稿不向发送方暴露，重启后按同一绑定和权限重开队列，最后一次成功写入的草稿可与已封段文件按序补传。确认上一段时保留草稿。未完成的首次快照、失败写入和存储不可用时无法保证恢复。跨版本复用旧队列前应先完成补传。当前持久化要求单写入方以及可读回的原子替换，最多 32 段和 1048576 个码元。启用草稿时也适用这些限制。
+`persistTail` 默认关闭。设为 `true` 后，从首帧开始每个有效事件同步替换队列内尚未封段的草稿，增加序列化与存储成本。草稿不向发送方暴露，重启后按同一绑定和权限重开队列，最后一次成功写入的草稿可与已封段文件按序补传。确认上一段时保留草稿。未完成的首次快照、失败写入和存储不可用时无法保证恢复。跨版本复用旧队列前应先完成补传。当前持久化要求单写入方以及可读回的原子替换，最多 32 段和 1048576 个码元。启用草稿时也适用这些限制。
+
+高频滚动时可改用限频草稿。以下两个阈值只用于说明，需根据设备实测和可接受的丢失范围设置。
+
+```js
+const queue = createSegments({
+  ...queueOptions,
+  persistTail: { maxEvents: 16, maxIntervalMs: 250 },
+})
+```
+
+两个参数都必须是正安全整数。每段首次形成可恢复快照时立即写入，此后每收到 16 个事件或事件时间距前次草稿达到 250 毫秒就写入，哪个先到就用哪个。按事件时间计算，没有后台定时器。静止时不会因等待 250 毫秒自动保存。仅在每次写入成功并且队列仍在正常录制时，突发退出最多丢失 15 个已接收但未再保存的事件。正在写入、失败写入和首次快照之前不适用此界限。正常切页应调用 stop.hide() 并检查 queue.flush()，主动封段会保留未到阈值的事件。撤权时直接清理，不等待下一次写入。
 
 ```js
 import {createJourney} from './browser/index.mjs'
@@ -69,3 +80,5 @@ grant.abort()
 Build a separate reviewed v3 fixture using the commands above. Pass explicit grants for layout, scroll, and component state. Forward only the chosen page and container offsets, one approved boolean per custom component, and the bounded geometry and palette of stable root slots. The example supports one nested list level. It never renders arbitrary CSS or component code.
 
 Opt into persistTail only with a single writer, atomic storage, and a measured synchronous write budget. Reopen for delivery only. A failed write or an incomplete first snapshot cannot be recovered. Verify scope, IDs, checksums and page order before calling createJourney. Only the last visit can be incomplete. Destroy playback and erase local data on withdrawal.
+
+Set persistTail to true for every event, or pass { maxEvents: 16, maxIntervalMs: 250 } to trade up to 15 accepted events for fewer writes between successful saves. Each segment saves its first complete state immediately. The interval uses incoming event timestamps, with no timer during idle periods. Flush on normal exit and erase immediately on revocation.

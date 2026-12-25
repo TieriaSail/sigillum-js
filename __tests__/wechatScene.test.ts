@@ -248,3 +248,87 @@ it.each(['visual', 'layout', 'scroll'] as const)('rechecks %s permission between
   expect(reads).toBe(0);
   expect(stop.status()).toBe('closed');
 });
+
+const limited = () => ({ maxEvents: 3, maxIntervalMs: 10 });
+it('saves the first snapshot, then uses whichever draft threshold is reached first', () => {
+  const db = store(),
+    policy = limited(),
+    config = { ...db.options, persistTail: policy };
+  const q = createSegments(config);
+  policy.maxEvents = 1;
+  policy.maxIntervalMs = 1;
+  const sequence = [meta, frame, sample(1), sample(2), sample(2), sample(11), sample(12), sample(13)];
+  for (const [i, e] of sequence.entries()) {
+    expect(q.emit(e)).toBe(true);
+    expect(db.writes()).toBe([0, 1, 1, 1, 2, 2, 3, 3][i]);
+    expect(q.peek()).toBeUndefined();
+  }
+  q.dispose();
+  const next = createSegments(db.options);
+  expect(decode(next.peek()!.bytes, 'scene').events).toEqual(sequence.slice(0, -1));
+});
+it('seals on explicit flush and hide even below the draft thresholds', () => {
+  const db = store(),
+    q = createSegments({ ...db.options, persistTail: limited() });
+  for (const e of [meta, frame, sample(1)]) expect(q.emit(e)).toBe(true);
+  expect(q.flush()).toBe(true);
+  expect(db.writes()).toBe(2);
+  expect(decode(q.peek()!.bytes, 'scene').events.at(-1)).toEqual(sample(1));
+  expect(q.emit(sample(3))).toBe(true);
+  expect(db.writes()).toBe(3);
+  expect(q.emit(sample(4))).toBe(true);
+  expect(q.emit(close)).toBe(true);
+  expect(db.writes()).toBe(4);
+  const row = JSON.parse(db.read()!);
+  expect(row.draft).toBeUndefined();
+  expect(decode(row.pending[1].bytes, 'scene').events.slice(2)).toEqual([sample(3), sample(4), close]);
+});
+it('preserves the draft clock across delivery of an earlier segment and a failed refresh', () => {
+  const db = store(),
+    config = { ...db.options, persistTail: limited(), batchSize: 8 },
+    q = createSegments(config);
+  for (const e of [meta, frame, sample(1), sample(2), sample(3), sample(4)]) expect(q.emit(e)).toBe(true);
+  expect(q.flush()).toBe(true);
+  for (const e of [sample(5), sample(6)]) expect(q.emit(e)).toBe(true);
+  const head = q.peek()!;
+  expect(q.acknowledge({ ...config, ...head, durable: true, status: 'accepted' })).toBe(true);
+  expect(q.emit(sample(14))).toBe(true);
+  const stored = db.read();
+  db.fail();
+  expect(q.emit(sample(15))).toBe(false);
+  expect(db.read()).toBe(stored);
+  const next = createSegments(db.options);
+  expect(decode(next.peek()!.bytes, 'scene').events.slice(2)).toEqual([sample(5)]);
+});
+it('checks revocation even on skipped draft writes', () => {
+  const db = store();
+  let authorized = true;
+  const q = createSegments({ ...db.options, persistTail: limited(), permitted: () => authorized });
+  expect(q.emit(meta) && q.emit(frame)).toBe(true);
+  authorized = false;
+  expect(q.emit(sample(1))).toBe(false);
+  expect(db.read()).toBe('{"deleted":true}');
+  expect(q.status()).toBe('closed');
+});
+it('rejects invalid draft thresholds before accessing storage', () => {
+  const db = store();
+  let reads = 0;
+  for (const value of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    for (const key of ['maxEvents', 'maxIntervalMs']) {
+      expect(() =>
+        createSegments({
+          ...db.options,
+          persistTail: { ...limited(), [key]: value },
+          storage: {
+            ...db.options.storage,
+            read: () => {
+              reads++;
+              return null;
+            },
+          },
+        }),
+      ).toThrow();
+    }
+  }
+  expect(reads).toBe(0);
+});
