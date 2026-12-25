@@ -76,6 +76,11 @@ function isolation(before, after) {
     Object.keys(preview.exports).slice(8),
     entries.map((n) => './wechat/' + n),
   );
+  assert.deepEqual(
+    Object.keys(preview.exports['./wechat/compiler']),
+    ['node', 'types'],
+    'compiler must be node-only',
+  );
   for (const n of entries) delete preview.exports['./wechat/' + n];
   delete normal.publishConfig;
   assert.deepEqual(preview, { ...normal, private: true });
@@ -103,7 +108,14 @@ function isolation(before, after) {
       assert.deepEqual(result, bundle(before, path, format), format + ' ' + path);
       unchanged[format + ' ' + path] = hash(result.bytes);
     }
-    assert.throws(() => bundle(after, './wechat/compiler', format), /Could not resolve/);
+    // Failing on transitive Node built-ins would mask an exposed compiler.
+    assert.throws(
+      () => bundle(after, './wechat/compiler', format),
+      (error) =>
+        error.errors?.length === 1 &&
+        error.errors[0].location?.file === '<stdin>' &&
+        error.errors[0].text === 'Could not resolve "sigillum-js/wechat/compiler"',
+    );
     for (const name of ['recorder', 'player']) {
       const result = bundle(after, './wechat/' + name, format);
       assert.ok(
