@@ -19,7 +19,7 @@
  */
 
 import { record } from 'rrweb';
-import { forgetAutoStop, refreshViews } from './recording/owners';
+import { forgetAutoStop, initializeOwners, refreshViews } from './recording/owners';
 import { hasStructureTimeline, projectWebEvent, readWebAccess, type LocalGrant, type WebAccess } from './webAccess';
 import { observeHistory } from './observeHistory';
 import { diagnosticError } from './uploadResult';
@@ -326,6 +326,7 @@ export class SessionRecorder {
   private uploadFn: ((chunk: RecordingChunk) => Promise<UploadResult>) | null = null;
 
   constructor(options: SessionRecorderOptions & { webAccess?: WebAccess }) {
+    initializeOwners(this);
     // Only direct instances can opt in. Never let a failed permission read
     // fall back to the legacy recorder, its cache recovery or custom plugins.
     this.restricted = 'webAccess' in options;
@@ -730,7 +731,7 @@ export class SessionRecorder {
   /**
    * 构建 rrweb record() 的完整配置
    */
-  private buildRrwebOptions(emitter: object): Record<string, any> {
+  private buildRrwebOptions(emitter: symbol): Record<string, any> {
     const rrwebConfig = this.options.rrwebConfig || {};
     const privacy = rrwebConfig.privacy || {};
     const maskInputOptions = { ...privacy.maskInputOptions };
@@ -886,7 +887,8 @@ export class SessionRecorder {
       this.lifecycle.resumeClock();
     }
 
-    const emitter = {};
+    // An object token can acquire a new identity in a reactive wrapper.
+    const emitter = Symbol();
     active.add(record);
     let released = false;
     const release = () => {

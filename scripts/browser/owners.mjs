@@ -1,6 +1,6 @@
 // Use the package's original ESM entries. The React renderer is supplied by the host.
 // The Vue entry accepts inject, onUnmounted and ref directly, without a Vue dependency.
-export async function checkOwners({ React, createRoot, react, vue }) {
+export async function checkOwners({ React, createRoot, react, vue, SessionRecorder }) {
   const options = { cache: { enabled: false }, onUpload: async () => ({ success: true }) };
   const expect = (ok, step) => { if (!ok) throw Error('Shared recorder: ' + step); };
   const wait = async (ready, step) => {
@@ -59,12 +59,12 @@ export async function checkOwners({ React, createRoot, react, vue }) {
     for (const { root, parent } of roots) { root.unmount(); parent.remove(); }
     recorder?.destroy();
   }
-  const mount = () => {
+  const mount = (injected, initial = 'recording') => {
     let release;
-    const handle = vue.useAutoRecord(() => undefined, fn => { release = fn; }, {
+    const handle = vue.useAutoRecord(() => injected, fn => { release = fn; }, {
       ref: value => ({ value }), recorderOptions: options,
     });
-    expect(handle.status.value === 'recording', 'Vue auto start');
+    expect(handle.status.value === initial, 'Vue auto start');
     return { release, handle };
   };
   try {
@@ -79,6 +79,27 @@ export async function checkOwners({ React, createRoot, react, vue }) {
     second.release();
   } finally {
     vue.resetRecorder();
+  }
+  // These entries have separate module scopes in the distributed package.
+  const injected = new SessionRecorder(options);
+  try {
+    const a = mount(injected);
+    expect(a.handle.recorder === injected, 'Vue injection');
+    a.release();
+    const b = mount(injected);
+    await injected.stop();
+    b.release();
+    const c = mount(injected, 'stopped');
+    injected.clearRecording();
+    expect(c.handle.status.value === 'idle' && !c.handle.sessionId.value, 'injected clear');
+    injected.setSessionId('chosen');
+    expect(c.handle.sessionId.value === 'chosen', 'injected ID');
+    injected.start();
+    injected.destroy();
+    expect(c.handle.status.value === 'idle' && !c.handle.sessionId.value, 'injected destroy');
+    c.release();
+  } finally {
+    injected.destroy();
   }
   return { clicks, seen };
 }

@@ -16,7 +16,7 @@ export class RecordingLifecycle {
   endTime = 0;
   disabled = false;
   detaching = false;
-  emitter: object | null = null;
+  emitter: symbol | null = null;
   controls: Array<() => void> | null = null;
 
   get status(): RecordingStatus { return this.phase; }
@@ -51,8 +51,9 @@ export class RecordingLifecycle {
   // rrweb may call into the SDK before returning the cleanup function.
   // Drain this generation's controls only once, even on startup failure.
   beginSetup(): () => void {
-    const queue: Array<() => void> = [];
-    this.controls = queue;
+    // Keep the identity returned by the host, including a reactive array.
+    this.controls = [];
+    const queue = this.controls;
     return () => {
       if (this.controls !== queue) return;
       this.controls = null;

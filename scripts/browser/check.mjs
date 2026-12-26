@@ -64,7 +64,8 @@ try {
           const { checkOwners } = await import('/owners.mjs');
           const react = await import('/react.js');
           const vue = await import('/vue.js');
-          return checkOwners({ React, createRoot, react, vue });
+          const { SessionRecorder } = await import('/sdk.js');
+          return checkOwners({ React, createRoot, react, vue, SessionRecorder });
         });
         assert.deepEqual(result, { clicks: 1, seen: ['recording', 'paused', 'recording', 'paused'] });
         assert.deepEqual(errors, []);

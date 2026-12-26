@@ -4,11 +4,37 @@ import type { SessionRecorderOptions } from '../types';
 type Callback = NonNullable<SessionRecorderOptions['onStatusChange']>;
 type Observer = (previous: Callback | undefined, ...args: [] | Parameters<Callback>) => void;
 type Group = { observers: Set<Observer>; notify: Callback; previous?: Callback };
-const subscriptions = new WeakMap<SessionRecorder, Group>();
+
+type Ownership = {
+  group?: Group;
+  users?: { count: number; dispose?: () => void };
+  automaticStop?: boolean;
+};
+
+// Each packaged entry has its own module scope. Keep these leases on the
+// recorder that was injected, never on a global list or a particular entry.
+const key = Symbol.for('sigillum-js/recording/owners/v1');
+export function initializeOwners(recorder: SessionRecorder) {
+  Object.defineProperty(recorder, key, { value: {} });
+}
+
+// Preserve same-entry behavior for an older injected recorder.
+const legacy = new WeakMap<SessionRecorder, Ownership>();
+function ownership(recorder: SessionRecorder): Ownership {
+  // Vue may wrap nested objects. Read the unwrapped, non-configurable slot.
+  const current: Ownership | undefined = Object.getOwnPropertyDescriptor(recorder, key)?.value;
+  if (current) return current;
+  let state = legacy.get(recorder);
+  if (!state) {
+    state = {};
+    legacy.set(recorder, state);
+  }
+  return state;
+}
 
 // ID changes and resets have no corresponding public status callback.
 export function refreshViews(recorder: SessionRecorder) {
-  const group = subscriptions.get(recorder);
+  const group = ownership(recorder).group;
   if (!group) return;
   for (const read of [...group.observers]) {
     if (!group.observers.has(read)) continue;
@@ -28,7 +54,8 @@ export function releaseInitialHandler(recorder: SessionRecorder) {
 // it already owns and never overwrite a later writer during cleanup.
 export function observeStatus(recorder: SessionRecorder, observer: Observer) {
   const options = configuration(recorder);
-  let group = subscriptions.get(recorder);
+  const state = ownership(recorder);
+  let group = state.group;
   if (!group || options.onStatusChange !== group.notify) {
     const previous = options.onStatusChange;
     const observers = new Set<Observer>();
@@ -56,47 +83,45 @@ export function observeStatus(recorder: SessionRecorder, observer: Observer) {
     };
     group = { observers, previous, notify };
     options.onStatusChange = notify;
-    subscriptions.set(recorder, group);
+    state.group = group;
   }
   const active = group;
   active.observers.add(observer);
   return () => {
     if (!active.observers.delete(observer) || active.observers.size) return;
-    if (subscriptions.get(recorder) === active) subscriptions.delete(recorder);
+    if (state.group === active) delete state.group;
     if (options.onStatusChange === active.notify) options.onStatusChange = active.previous;
   };
 }
 
 // A component remount may restart the session stopped by the last owner.
 // An explicit stop, pause or revoke must never grant that permission.
-const automaticStops = new WeakSet<SessionRecorder>();
-export function forgetAutoStop(recorder: SessionRecorder) { automaticStops.delete(recorder); }
-
-const users = new WeakMap<SessionRecorder, { count: number; dispose?: () => void }>();
+export function forgetAutoStop(recorder: SessionRecorder) { delete ownership(recorder).automaticStop; }
 
 // Joining an existing owner must not undo a deliberate stop. A new
 // React tree or plugin can opt into its normal first-mount behavior.
 export function shouldStart(recorder: SessionRecorder, freshOwner: boolean) {
   const status = recorder.getStatus();
+  const state = ownership(recorder);
   return status === 'idle' || (status === 'stopped' &&
-    (automaticStops.has(recorder) || (freshOwner && !users.has(recorder))));
+    (state.automaticStop === true || (freshOwner && !state.users)));
 }
 
 // A Vue app owns disposal. Automatic component recordings share a stop lease.
 export function retain(recorder: SessionRecorder, dispose?: () => void) {
-  const owners = users.get(recorder) ?? { count: 0 };
+  const state = ownership(recorder);
+  const owners = state.users ??= { count: 0 };
   if (dispose) owners.dispose = dispose;
-  users.set(recorder, owners);
   owners.count++;
   let held = true;
   return () => {
     if (!held) return;
     held = false;
     if (--owners.count) return;
-    users.delete(recorder);
+    delete state.users;
     if (owners.dispose) owners.dispose();
     else if (recorder.getStatus() === 'recording' || recorder.getStatus() === 'paused') {
-      automaticStops.add(recorder);
+      state.automaticStop = true;
       recorder.stop().catch(() => {});
     }
   };

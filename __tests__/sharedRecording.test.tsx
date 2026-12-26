@@ -228,3 +228,69 @@ it('does not restart an explicitly stopped Vue app when another plugin attaches'
   try { expect(getRecorder()?.getStatus()).toBe('stopped'); }
   finally { a.unmount(); b.unmount(); }
 });
+
+it('shares a single injected recorder across isolated module copies', async () => {
+  // Model a reactive wrapper that proxies nested object properties.
+  const recorder = new Proxy(getRecorder(options), {
+    get(target, key, receiver) {
+      const value = Reflect.get(target, key, receiver);
+      return typeof key === 'symbol' && value && typeof value === 'object' ? new Proxy(value, {}) : value;
+    },
+  });
+  vi.resetModules();
+  const other = await import('../src/vue');
+  const mount = () => {
+    const cleanup: Array<() => void> = [];
+    const view = other.useAutoRecord(<T,>() => recorder as T, fn => cleanup.push(fn), {
+      ref: <T,>(value: T) => ({ value }),
+    });
+    return { view, release: () => cleanup[0]() };
+  };
+  const first = mount();
+  expect(first.view.recorder).toBe(recorder);
+  first.release();
+  const second = mount();
+  expect(second.view.status.value).toBe('recording');
+  await recorder.stop();
+  second.release();
+  const third = mount();
+  try {
+    expect(recorder.getStatus()).toBe('stopped');
+    recorder.clearRecording();
+    expect([third.view.status.value, third.view.sessionId.value]).toEqual(['idle', '']);
+    recorder.setSessionId('chosen');
+    expect(third.view.sessionId.value).toBe('chosen');
+    recorder.start();
+    recorder.destroy();
+    expect([third.view.status.value, third.view.sessionId.value]).toEqual(['idle', '']);
+  } finally { third.release(); }
+});
+
+it('keeps startup controls live through a stable reactive wrapper', async () => {
+  const cache = new WeakMap<object, object>();
+  function wrap<T extends object>(object: T): T {
+    if (cache.has(object)) return cache.get(object) as T;
+    const result = new Proxy(object, {
+      get(target, key, receiver) {
+        const value = Reflect.get(target, key, receiver);
+        if (!value || typeof value !== 'object') return value;
+        if (key !== 'lifecycle' && key !== 'controls' && key !== 'emitter') return value;
+        return wrap(value);
+      },
+    });
+    cache.set(object, result);
+    return result;
+  }
+  const recorder = wrap(getRecorder(options));
+  const cleanup: Array<() => void> = [];
+  const view = autoVue(<T,>() => recorder as T, fn => cleanup.push(fn));
+  try {
+    expect(view.status).toBe('recording');
+    recorder.pause();
+    expect(view.status).toBe('paused');
+    recorder.resume();
+    expect(view.status).toBe('recording');
+    await recorder.stop();
+    expect(view.status).toBe('stopped');
+  } finally { cleanup[0](); }
+});

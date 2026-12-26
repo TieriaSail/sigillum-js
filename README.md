@@ -599,3 +599,5 @@ The first initialization supplies the singleton's upload and permission settings
 A React view can call `useSessionRecorder()` before a sibling supplies the first configuration through the same entry. An ID accepted while idle updates all mounted views. An ID rejected during recording never replaces the displayed ID. Clearing the recording refreshes the views. Export any authorized data you need before clearing.
 
 A component joining an existing automatic owner respects an explicit stop. With standalone Vue `useAutoRecord`, a new mount starts another session if the previous one ended automatically on the last unmount. Retire the instance and check consent again when changing accounts or revoking access.
+
+When providing a recorder created by the root entry to Vue, use the same package version for both imports. Provide the same instance under `SIGILLUM_RECORDER_KEY`. After automatic teardown, a later manual stop on that instance still prevents `useAutoRecord` from starting it on the next visit.
