@@ -595,3 +595,7 @@ Run `npm run example:viewer` in the checkout and open `examples/offline/dist/ind
 Within one React entry, each `useSessionRecorder` subscription detaches independently. The last `useAutoRecord` owner stops automatic recording. A Vue plugin keeps its recorder until the last attached app and automatic component unmount. Mounting another owner does not resume a manual pause. Explicit pause, stop and revocation affect the shared recorder.
 
 The first initialization supplies the singleton's upload and permission settings. Use one recorder entry per page. Stop capture, handle retained data under its original permissions and create a fresh instance when changing accounts. WeChat visual subpaths remain in a separate development build.
+
+A React view can call `useSessionRecorder()` before a sibling supplies the first configuration through the same entry. An ID accepted while idle updates all mounted views. An ID rejected during recording never replaces the displayed ID. Clearing the recording refreshes the views. Export any authorized data you need before clearing.
+
+A component joining an existing automatic owner respects an explicit stop. With standalone Vue `useAutoRecord`, a new mount starts another session if the previous one ended automatically on the last unmount. Retire the instance and check consent again when changing accounts or revoking access.

@@ -1,5 +1,6 @@
 // Copied to an isolated consumer, outside the checkout. Only public subpaths work here.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -96,6 +97,81 @@ assert.deepEqual(
   events.map((e) => e.data.source ?? e.type),
   [4, 2, 8, 4],
 );
+
+// Delivery and capture share a writer. A failed probe or an invalid
+// acknowledgement must not discard a different, unsealed tail.
+function checkReceipts(events) {
+  for (const mode of ['probe', 'invalid', 'array', 'dispose', 'withdraw', 'ordinary', 'write-error']) {
+    let disk = null, denied = false, readError = false, writing = true, late = 0;
+    const binding = { scope: 'sample', recordingId: 'visit', policyVersion: 'p', identityEpoch: 1 };
+    const queue = createSegments({
+      ...binding,
+      version: 3,
+      permitted: () => !denied,
+      sha256: bytes => createHash('sha256').update(bytes).digest('hex'),
+      storage: {
+        read() { if (readError) throw Error('offline'); return disk; },
+        replace(key, previous, next) {
+          if (!writing || previous !== disk) return false;
+          disk = next;
+          return true;
+        },
+      },
+    });
+    const [meta, frame, scroll, end] = events;
+    assert.ok(queue.emit(meta) && queue.emit(frame) && queue.flush());
+    const head = queue.peek();
+    assert.ok(head && queue.emit(scroll));
+    const ack = { ...binding, index: head.index, sha256: head.sha256, durable: true, status: 'accepted' };
+    const original = disk;
+    if (mode === 'probe') {
+      readError = true;
+      assert.equal(queue.peek(), undefined);
+      readError = false;
+    } else if (mode === 'array') {
+      assert.equal(queue.acknowledge(Object.assign([], ack)), false);
+    } else if (mode === 'ordinary') {
+      assert.equal(queue.acknowledge({ ...ack, index: 7 }), false);
+    } else if (mode === 'write-error') {
+      writing = false;
+      assert.equal(queue.acknowledge(ack), false);
+      assert.equal(queue.status(), 'gap');
+      assert.equal(disk, original);
+      queue.dispose();
+      continue;
+    } else {
+      let entered = false;
+      const hostile = new Proxy(ack, {
+        getOwnPropertyDescriptor(target, key) {
+          if (entered) late++;
+          entered = true;
+          if (mode === 'invalid') throw Error('bad receipt');
+          if (mode === 'dispose') queue.dispose();
+          if (mode === 'withdraw') denied = true;
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      });
+      assert.equal(queue.acknowledge(hostile), false);
+      assert.ok(entered);
+      assert.equal(late, 0, 'no receipt access after retirement');
+      if (mode !== 'invalid') {
+        assert.equal(queue.status(), 'closed');
+        assert.equal(disk, mode === 'dispose' ? original : '{"deleted":true}');
+        continue;
+      }
+    }
+    assert.equal(queue.status(), 'recording', mode);
+    assert.equal(disk, original);
+    assert.deepEqual(queue.peek(), head);
+    assert.ok(queue.acknowledge(ack));
+    assert.ok(queue.emit(end));
+    const tail = queue.peek();
+    assert.equal(tail.index, 1);
+    assert.deepEqual(JSON.parse(tail.bytes).events.slice(-2), [scroll, end]);
+    queue.dispose();
+  }
+}
+checkReceipts(events);
 
 // Both module systems must agree on ownership and preserve native callback behavior.
 const original = page.setData;

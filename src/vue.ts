@@ -30,7 +30,7 @@ import {
   isRecorderInitialized,
   resetRecorder,
 } from './SessionRecorder';
-import { observeStatus, retain } from './recording/owners';
+import { observeStatus, retain, shouldStart } from './recording/owners';
 import { isBrowser } from './compatibility';
 import type { SessionRecorderOptions, RecordingStatus } from './types';
 
@@ -104,11 +104,12 @@ export function createSigillumPlugin(options: SigillumPluginOptions) {
       const recorder = getRecorder(options);
       app.provide(SIGILLUM_RECORDER_KEY, recorder);
 
+      const start = autoStart && shouldStart(recorder, true);
       const release = retain(recorder, () => {
         if (isRecorderInitialized() && getRecorder() === recorder) resetRecorder();
         else recorder.destroy();
       });
-      if (autoStart && recorder.getStatus() !== 'paused') recorder.start();
+      if (start) recorder.start();
       const unmount = app.unmount;
       app.unmount = function (...args: []) {
         try { return Reflect.apply(unmount, app, args); }
@@ -221,7 +222,7 @@ export function useAutoRecord(
     recorder = getRecorder(recorderOptions);
   }
 
-  if (recorder && recorder.getStatus() === 'idle') {
+  if (recorder && shouldStart(recorder, false)) {
     recorder.start();
   }
 

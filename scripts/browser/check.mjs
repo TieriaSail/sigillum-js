@@ -32,6 +32,10 @@ const modules = new Map([
   ['/observation.js', observation], ['/visual-lab.js', lab],
   ['/replay.js', replay], ['/sdk.js', sdk], ['/rrweb.js', rrweb], ['/ui.js', ui], ['/peers.js', peers],
 ]);
+modules.set('/owners.mjs', readFileSync('scripts/browser/owners.mjs'));
+for (const name of ['react', 'vue']) {
+  modules.set('/' + name + '.js', execFileSync('tar', ['-xOzf', archive, 'package/dist/' + name + '.js']));
+}
 modules.set('/cache-upgrade.js', readFileSync('scripts/browser/cache-upgrade.mjs'));
 for (const version of ['2.1.0-beta.5', '2.1.0-beta.6']) {
   modules.set('/' + version + '.js', readFileSync(join(output, 'upgrade', version, 'dist/index.js')));
@@ -54,6 +58,19 @@ try {
     });
     try {
       await page.goto('https://example.invalid/');
+      if (scenario === 'framework-owners') {
+        const result = await page.evaluate(async () => {
+          const { default: React, createRoot } = await import('/peers.js');
+          const { checkOwners } = await import('/owners.mjs');
+          const react = await import('/react.js');
+          const vue = await import('/vue.js');
+          return checkOwners({ React, createRoot, react, vue });
+        });
+        assert.deepEqual(result, { clicks: 1, seen: ['recording', 'paused', 'recording', 'paused'] });
+        assert.deepEqual(errors, []);
+        passed.push(scenario);
+        continue;
+      }
       if (scenario.startsWith('upgrade-')) {
         await page.evaluate(async version => {
           const older = await import('/' + version + '.js');

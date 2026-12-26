@@ -151,6 +151,29 @@ export function createSegments(options: Options) {
       busy = false;
     }
   }
+  // Only receipt parsing is recoverable here. A failed compare-and-swap
+  // still invalidates the writer and must be handled by run().
+  function confirms(ack: Ack, first: Segment) {
+    try {
+      if (!ack || typeof ack !== 'object' || Array.isArray(ack)) return false;
+      const get = (name: keyof Ack): unknown =>
+        allowed() ? Object.getOwnPropertyDescriptor(ack, name)?.value : undefined;
+      const status = get('status');
+      return (
+        (status === 'accepted' || status === 'duplicate') &&
+        get('scope') === scope &&
+        get('identityEpoch') === identityEpoch &&
+        get('policyVersion') === policyVersion &&
+        get('recordingId') === recordingId &&
+        get('index') === first.index &&
+        get('sha256') === first.sha256 &&
+        get('durable') === true &&
+        allowed()
+      );
+    } catch {
+      return false;
+    }
+  }
   function digest(bytes: string) {
     const value = sha256(bytes);
     check(typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) && allowed());
@@ -283,25 +306,19 @@ export function createSegments(options: Options) {
     peek: () =>
       run(() => {
         const first = queue.pending[0];
-        return first && storage.read(key) === raw ? Object.freeze({ ...first }) : undefined;
+        if (!first) return;
+        // A transient read failure withholds delivery without losing the
+        // unsealed events. Future delivery still requires an exact disk match.
+        try {
+          return storage.read(key) === raw ? Object.freeze({ ...first }) : undefined;
+        } catch {
+          return;
+        }
       }),
     acknowledge: (ack: Ack) =>
       run(() => {
         const first = queue.pending[0];
-        if (!first || !ack || typeof ack !== 'object') return false;
-        const get = (name: keyof Ack) => Object.getOwnPropertyDescriptor(ack, name)?.value;
-        const status = get('status');
-        if (
-          get('scope') !== scope ||
-          get('identityEpoch') !== identityEpoch ||
-          get('policyVersion') !== policyVersion ||
-          get('recordingId') !== recordingId ||
-          get('index') !== first.index ||
-          get('sha256') !== first.sha256 ||
-          get('durable') !== true ||
-          (status !== 'accepted' && status !== 'duplicate')
-        )
-          return false;
+        if (!first || !confirms(ack, first)) return false;
         save({ ...queue, pending: queue.pending.slice(1) });
         return true;
       }) === true,

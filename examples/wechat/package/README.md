@@ -115,3 +115,11 @@ if (accept) queryApprovedRects(rows => accept(() => rows))
 ### Static styles and page returns
 
 Compile the reviewed ID-only WXSS subset with compileStyles. Reserve a measurement with stop.measureLayout after rendering. Supply rectangles in the reviewed order only while authorized. Native media, map and canvas surfaces remain empty boxes. Start a fresh recording ID on every show, including returns. Close only that visit's handle, erase retained files separately on withdrawal and keep untrusted input out of the template and style plans.
+
+### 查询与回执失败
+
+`peek()` 在存储暂时不可读时返回 undefined，宿主需稍后重试。只有存储仍与当前写入方一致时才返回待发段。回执必须是具有所需自有数据属性的对象。数组、访问器或无法读取的字段均不能作为持久化确认。请检查 `acknowledge()` 的返回值。无效回执保留待发段和当前未封段数据。实际写入失败时会进入 gap，停止当前录制并按原绑定检查恢复。撤权后立即擦除，切勿继续发送。
+
+### Delivery failures
+
+An unavailable read withholds delivery. Retry `peek()` after storage recovers. A receipt must supply the required own data properties. Invalid receipts leave the pending and unsealed data intact. Check the result of `acknowledge()`. A failed write puts the queue in gap. Stop capture and reopen authorized data under the original binding. On withdrawal, erase retained data and stop delivery.

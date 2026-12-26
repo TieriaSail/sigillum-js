@@ -19,6 +19,7 @@
  */
 
 import { record } from 'rrweb';
+import { forgetAutoStop, refreshViews } from './recording/owners';
 import { hasStructureTimeline, projectWebEvent, readWebAccess, type LocalGrant, type WebAccess } from './webAccess';
 import { observeHistory } from './observeHistory';
 import { diagnosticError } from './uploadResult';
@@ -839,6 +840,7 @@ export class SessionRecorder {
   // ==================== 录制生命周期 ====================
 
   private beginSession(): void {
+    forgetAutoStop(this);
     const requested = this.status === 'idle' ? this.sessionId : '';
     this.resetState();
     const custom = requested && !inUse(requested);
@@ -1419,7 +1421,9 @@ export class SessionRecorder {
   setSessionId(id: string): void {
     if (this.restricted) return;
     if (this.status === 'idle' && !this.lifecycle.controls) {
+      if (this.sessionId === id) return;
       this.sessionId = id;
+      refreshViews(this);
     } else {
       this.log('Cannot set sessionId while recording');
     }
@@ -1665,6 +1669,7 @@ export class SessionRecorder {
     // replacing the session. A stop() already in progress still owns its tail.
     if (this.status === 'paused') this.uploads.cancel();
     this.resetState();
+    refreshViews(this);
     this.log('Recording data cleared');
   }
 
@@ -1675,6 +1680,7 @@ export class SessionRecorder {
   destroy(): void {
     if (this.disabled) return;
     this.lifecycle.disabled = true;
+    forgetAutoStop(this);
     if (this.restricted) {
       const access = this.access;
       this.access = undefined;
@@ -1683,6 +1689,7 @@ export class SessionRecorder {
       this.lifecycle.emitter = null;
       this.clearTimers();
       this.resetState();
+      refreshViews(this);
       try { access?.signal.removeEventListener('abort', this.revokeLocal); } catch { /* detached */ }
       try { stop?.(); } catch { /* revocation is terminal even on a failing cleanup */ }
       return;
@@ -1695,6 +1702,7 @@ export class SessionRecorder {
     this.unregisterUnloadHandler();
     this.setStatus('stopped');
     this.resetState();
+    refreshViews(this);
     this.cacheManager = null;
     this.log('Destroyed');
   }

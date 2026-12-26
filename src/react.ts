@@ -9,9 +9,12 @@ import {
   getRecorder,
   isRecorderInitialized,
 } from './SessionRecorder';
-import { observeStatus, retain, releaseInitialHandler } from './recording/owners';
+import { observeStatus, retain, releaseInitialHandler, shouldStart } from './recording/owners';
 import { isBrowser } from './compatibility';
 import type { SessionRecorderOptions, RecordingStatus, RecordingSummary, SessionMetadata, RouteChange } from './types';
+
+// Optionless views can mount before the sibling that supplies the configuration.
+const waiting = new Set<(recorder: SessionRecorder) => void>();
 
 /**
  * useSessionRecorder Hook
@@ -67,22 +70,37 @@ export function useSessionRecorder(options?: SessionRecorderOptions) {
     return null;
   }, []);
 
-  // 订阅 recorder 的状态变化以驱动 React re-render
+  const configured = options !== undefined;
   useEffect(() => {
+    let detach: (() => void) | undefined;
+    function attach(recorder: SessionRecorder) {
+      recorderRef.current = recorder;
+      const sync = () => {
+        setStatus(recorder.getStatus());
+        setSessionIdState(recorder.getSessionId());
+      };
+      sync();
+      detach = observeStatus(recorder, (previous, ...change) => {
+        sync();
+        if (!change.length) return;
+        const handler = optionsRef.current?.onStatusChange;
+        if (handler && handler !== previous) handler(...change);
+      });
+    }
     const recorder = getOrCreateRecorder();
-    if (!recorder) return;
-
-    // 同步初始值
-    setStatus(recorder.getStatus());
-    setSessionIdState(recorder.getSessionId());
-
-    return observeStatus(recorder, (previous, next, prev) => {
-      setStatus(recorder.getStatus());
-      setSessionIdState(recorder.getSessionId());
-      const handler = optionsRef.current?.onStatusChange;
-      if (handler && handler !== previous) handler(next, prev);
-    });
-  }, [getOrCreateRecorder]);
+    if (recorder) {
+      for (const pending of [...waiting]) {
+        if (waiting.delete(pending)) pending(recorder);
+      }
+      attach(recorder);
+    } else if (isBrowser()) {
+      waiting.add(attach);
+    }
+    return () => {
+      waiting.delete(attach);
+      detach?.();
+    };
+  }, [getOrCreateRecorder, configured]);
 
   const start = useCallback(() => {
     const recorder = getOrCreateRecorder();
@@ -122,7 +140,6 @@ export function useSessionRecorder(options?: SessionRecorderOptions) {
   const setSessionId = useCallback((id: string) => {
     const recorder = getOrCreateRecorder();
     recorder?.setSessionId(id);
-    setSessionIdState(id);
   }, [getOrCreateRecorder]);
 
   const getSummary = useCallback((): RecordingSummary | null => {
@@ -190,8 +207,9 @@ export function useAutoRecord(options: SessionRecorderOptions) {
   useEffect(() => {
     const recorder = current();
     if (!recorder) return;
+    const start = shouldStart(recorder, true);
     const release = retain(recorder);
-    if (recorder.getStatus() !== 'paused') recorder.start();
+    if (start) recorder.start();
     return release;
   }, [current]);
 
