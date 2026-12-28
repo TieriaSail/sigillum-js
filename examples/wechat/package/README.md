@@ -62,6 +62,13 @@ const started = stop.ready(() => page.data)
 
 队列可使用 createSegments，提供独立的存储授权、原子替换、摘要和回执。普通退出依次调用 stop.hide()、stop()、queue.flush()，检查失败，再执行 queue.dispose()。撤权时立即停录、queue.erase() 和销毁播放器，另行处理已导出副本。不要把事后过滤当作读取授权。
 
+若选择自动观察，下面这行替代上例的 `stop.ready(...)`。传入宿主确认过的原始方法。若页面代理忽略或替换了安装操作，观察器返回失败。停止此次录制，保留业务本身的 `setData` 调用。撤权时若 `queue.erase()` 返回 false，保留队列句柄以便重试删除。队列已停止交付，底层存储可能仍有数据。
+
+```js
+const started = stop.observe(page, originalSetData)
+if (!started) stop()
+```
+
 录制端支持 CommonJS，也可以通过构建工具处理 ESM 导入。若小程序工具链不能解析子路径，先将 record.cjs 打包为面向小程序的 CommonJS 模块。不要深度导入 dist。类型检查建议显式列出项目需要的全局类型，避免自动载入无关的传递类型。空白 TypeScript 测试项目可用 `"types": []`。保留 strict，业务项目按需列入微信和 Node 类型。
 
 ### 浏览器回放
@@ -86,6 +93,8 @@ grant.abort()
 ### English
 
 The private build adds three explicit subpaths to the same SDK. The public package does not expose them yet. Build and check it with the commands above in a trusted checkout. Install the tarball only in an isolated test project. Generate a reviewed, local JSON plan in Node, pass it to createRecorder in the mini program, and load the separate player only in the replay UI. Never use recording data as a template or policy. ESM and CommonJS use the same recorder ownership checks.
+
+Use `stop.observe(page, originalSetData)` in place of `stop.ready(...)` for automatic observation. Stop recording if installation fails. If `queue.erase()` returns false, retain the handle and retry deletion after storage recovers. Delivery stops even if the stored bytes remain.
 
 Grant access before reading data. Authorize storage separately. Stop capture, erase the queue and abort playback on withdrawal. Verify ownership and file integrity before playback. Keep readers available for all retained formats when rolling back. WeChat IDE and physical device validation are still outstanding.
 

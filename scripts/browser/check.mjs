@@ -32,6 +32,7 @@ const modules = new Map([
   ['/observation.js', observation], ['/visual-lab.js', lab],
   ['/replay.js', replay], ['/sdk.js', sdk], ['/rrweb.js', rrweb], ['/ui.js', ui], ['/peers.js', peers],
 ]);
+modules.set('/resources.mjs', readFileSync('scripts/browser/resources.mjs'));
 modules.set('/owners.mjs', readFileSync('scripts/browser/owners.mjs'));
 for (const name of ['react', 'vue']) {
   modules.set('/' + name + '.js', execFileSync('tar', ['-xOzf', archive, 'package/dist/' + name + '.js']));
@@ -58,6 +59,16 @@ try {
     });
     try {
       await page.goto('https://example.invalid/');
+      if (scenario === 'resource-lifecycle') {
+        await page.evaluate(async () => {
+          const { SessionRecorder } = await import('/sdk.js');
+          const { verifyResources } = await import('/resources.mjs');
+          await verifyResources(SessionRecorder);
+        });
+        assert.deepEqual(errors, []);
+        passed.push(scenario);
+        continue;
+      }
       if (scenario === 'framework-owners') {
         const result = await page.evaluate(async () => {
           const { default: React, createRoot } = await import('/peers.js');

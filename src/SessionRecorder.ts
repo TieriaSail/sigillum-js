@@ -21,6 +21,7 @@
 import { record } from 'rrweb';
 import { forgetAutoStop, initializeOwners, refreshViews } from './recording/owners';
 import { hasStructureTimeline, projectWebEvent, readWebAccess, type LocalGrant, type WebAccess } from './webAccess';
+import { recordingResources, type RecordingResources } from './recording/Resources';
 import { observeHistory } from './observeHistory';
 import { diagnosticError } from './uploadResult';
 import { copyChunk } from './copyChunk';
@@ -278,9 +279,8 @@ export class SessionRecorder {
   private get startTime(): number { return this.lifecycle.startTime; }
   private get endTime(): number { return this.lifecycle.endTime; }
 
-  private cacheTimer: number | null = null;
-  private maxDurationTimer: number | null = null;
-  private unloadHandler: ((e: PageTransitionEvent) => void) | null = null;
+  private resources?: RecordingResources;
+  private unloadHandler: (() => void) | null = null;
   private visibilityHandler: (() => void) | null = null;
 
   /** 是否因不兼容而禁用 */
@@ -296,8 +296,6 @@ export class SessionRecorder {
   // ========== 路由追踪 ==========
   private routeChanges: RouteChange[] = [];
   private currentUrl: string = '';
-  private popstateHandler: (() => void) | null = null;
-  private routeUnsubscribers: Array<() => void> = [];
 
   // ========== 行为统计 ==========
   private clickCount: number = 0;
@@ -307,8 +305,6 @@ export class SessionRecorder {
   private selectionCount: number = 0;
 
   // ========== 分段上传 ==========
-  private chunkTimer: number | null = null;
-  private chunkRetry: ReturnType<typeof setTimeout> | null = null;
   private uploads = new UploadQueue();
   private journal = new CacheJournal();
   private reportingConflict = false;
@@ -524,18 +520,22 @@ export class SessionRecorder {
   /**
    * 开始监听路由变化
    */
-  private startRouteTracking(): void {
-    this.currentUrl = readOptional(() => window.location.href, '');
-
+  private startRouteTracking(resources: RecordingResources, emitter: symbol): void {
+    const url = readOptional(() => window.location.href, '');
+    if (this.lifecycle.emitter !== emitter) return;
+    this.currentUrl = url;
     const observe = () => {
-      try { this.onRouteChange(window.location.href); } catch { /* isolate diagnostics */ }
+      if (this.lifecycle.emitter !== emitter) return;
+      try {
+        const next = window.location.href;
+        if (this.lifecycle.emitter === emitter) this.onRouteChange(next);
+      } catch { /* isolate diagnostics */ }
     };
-    this.popstateHandler = observe;
-    window.addEventListener('popstate', observe);
-    this.routeUnsubscribers = [
-      observeHistory('pushState', observe),
-      observeHistory('replaceState', observe),
-    ];
+    resources.listen(window, 'popstate', observe);
+    for (const key of ['pushState', 'replaceState'] as const) {
+      if (this.lifecycle.emitter !== emitter) return;
+      resources.own(observeHistory(key, observe));
+    }
   }
 
   /**
@@ -561,19 +561,6 @@ export class SessionRecorder {
     }
 
     this.log('Route changed:', change.from, '->', change.to);
-  }
-
-  /**
-   * 停止路由追踪
-   */
-  private stopRouteTracking(): void {
-    if (this.popstateHandler) {
-      window.removeEventListener('popstate', this.popstateHandler);
-      this.popstateHandler = null;
-    }
-
-    for (const unsubscribe of this.routeUnsubscribers) unsubscribe();
-    this.routeUnsubscribers = [];
   }
 
   // ==================== 行为统计 ====================
@@ -643,29 +630,30 @@ export class SessionRecorder {
   /**
    * 启动分段上传定时器
    */
-  private startChunkTimer(): void {
+  private startChunkTimer(resources: RecordingResources, emitter: symbol): void {
     const config = this.options.chunkedUpload;
     if (!config?.enabled || !this.uploadFn) return;
 
     const interval = config.interval ?? 60000;
 
-    const emitter = this.lifecycle.emitter;
-    this.chunkTimer = setInterval(() => {
+    let cancelRetry: (() => void) | undefined;
+    resources.interval(() => {
       if (emitter !== this.lifecycle.emitter || this.uploads.active) return;
       this.uploadChunk(false).then(success => {
         if (emitter !== this.lifecycle.emitter || this.status !== 'recording') return;
         if (success) {
-          this.clearChunkRetry();
-        } else if (this.chunkRetry === null) {
-          this.chunkRetry = setTimeout(() => {
-            this.chunkRetry = null;
+          cancelRetry?.();
+          cancelRetry = undefined;
+        } else if (!cancelRetry) {
+          cancelRetry = resources.timeout(() => {
+            cancelRetry = undefined;
             if (emitter === this.lifecycle.emitter && this.status === 'recording') {
               this.uploadChunk(false).catch(err => this.log('Chunk retry error:', err));
             }
           }, 5000);
         }
       }).catch((err) => this.log('Chunk timer error:', err));
-    }, interval) as unknown as number;
+    }, interval);
 
     this.log('Chunked upload enabled, interval:', interval);
   }
@@ -969,14 +957,15 @@ export class SessionRecorder {
       if (this.lifecycle.emitter !== emitter) return;
       this.log('Started recording, sessionId:', this.sessionId);
 
-      // 启动路由追踪
-      if (!this.restricted) this.startRouteTracking();
-
-      // 启动缓存定时器
-      this.startCacheTimer();
-
-      // 启动分段上传定时器
-      this.startChunkTimer();
+      if (this.lifecycle.emitter !== emitter) return;
+      const resources = recordingResources(error => this.emitError(error));
+      this.resources = resources;
+      if (!this.restricted) this.startRouteTracking(resources, emitter);
+      if (this.lifecycle.emitter !== emitter) return;
+      this.startCacheTimer(resources, emitter);
+      if (this.lifecycle.emitter !== emitter) return;
+      this.startChunkTimer(resources, emitter);
+      if (this.lifecycle.emitter !== emitter) return;
 
       // 设置最大录制时长（resume 时扣除已录制的时间）
       if (this.options.maxDuration) {
@@ -986,22 +975,18 @@ export class SessionRecorder {
           this.log('Max duration already exceeded, stopping');
           this.stop().catch((err) => this.log('Error stopping after maxDuration:', err));
         } else {
-          this.maxDurationTimer = setTimeout(() => {
-            if (this.status === 'recording') {
+          resources.timeout(() => {
+            if (this.lifecycle.emitter === emitter && this.status === 'recording') {
               this.log('Max duration reached, stopping');
               this.stop().catch((err) => this.log('Error stopping after maxDuration:', err));
             }
-          }, remaining) as unknown as number;
+          }, remaining);
         }
       }
 
       if (this.lifecycle.emitter !== emitter) return;
 
-      // 注册页面卸载处理（先清理旧的，防止 pause/resume 泄漏监听器）
-      if (this.options.uploadOnUnload !== false) {
-        this.unregisterUnloadHandler();
-        this.registerUnloadHandler();
-      }
+      if (this.options.uploadOnUnload !== false) this.registerUnloadHandler(resources, emitter);
     } catch (error) {
       if (this.lifecycle.emitter !== emitter) {
         release();
@@ -1011,10 +996,13 @@ export class SessionRecorder {
       const stop = this.stopRecordingFn;
       if (!stop) release();
       this.stopRecordingFn = null;
-      try { stop?.(); } catch { /* preserve the startup error */ }
-      this.clearTimers();
-      this.stopRouteTracking();
-      this.unregisterUnloadHandler();
+      // A partially installed listener can call pause/resume from its
+      // removal hook. Don't let a new recording inherit this rollback.
+      this.lifecycle.detaching = true;
+      try {
+        try { stop?.(); } catch { /* preserve the startup error */ }
+        this.clearCaptureResources();
+      } finally { this.lifecycle.detaching = false; }
       this.log('Failed to start recording:', error);
       if (resuming) {
         this.lifecycle.pauseClock();
@@ -1055,9 +1043,11 @@ export class SessionRecorder {
     const stop = this.stopRecordingFn;
     this.stopRecordingFn = null;
     this.lifecycle.detaching = true;
-    try { stop?.(); }
-    catch (error) { this.emitError(error); }
-    finally { this.lifecycle.detaching = false; }
+    try {
+      try { stop?.(); } catch (error) { this.emitError(error); }
+      // Retire listeners while reentrant pause/stop still see a detached session.
+      this.clearCaptureResources();
+    } finally { this.lifecycle.detaching = false; }
     return !this.disabled;
   }
 
@@ -1070,6 +1060,7 @@ export class SessionRecorder {
     this.stopRecordingFn = null;
     try { stop?.(); }
     catch { this.destroy(); return false; }
+    this.clearCaptureResources();
     if (!this.access || this.access.signal.aborted) {
       this.destroy();
       return false;
@@ -1087,15 +1078,8 @@ export class SessionRecorder {
     if (!this.detachRecording()) return;
     if (owner !== this.identity.revision) switching = true;
 
-    // 清理定时器，标记缓存停止（防止 in-flight saveChunk 产生幽灵缓存）
-    this.clearTimers();
+    // An outstanding cache write must not reschedule an already stopped journal.
     this.journal.stopped = true;
-
-    // 停止路由追踪
-    this.stopRouteTracking();
-
-    // 移除卸载处理
-    this.unregisterUnloadHandler();
 
     this.lifecycle.stopClock();
     const stoppedSession = this.sessionId;
@@ -1159,9 +1143,6 @@ export class SessionRecorder {
       if (this.disabled || this.getStatus() !== 'stopped' || this.identity.pending !== next) return;
       this.beginSession();
     }
-    this.clearTimers();
-    this.stopRouteTracking();
-    this.unregisterUnloadHandler();
     this.lifecycle.pauseClock();
     this.setStatus('paused');
     this.log('Paused recording');
@@ -1182,16 +1163,16 @@ export class SessionRecorder {
   /**
    * 启动缓存定时器
    */
-  private startCacheTimer(): void {
+  private startCacheTimer(resources: RecordingResources, emitter: symbol): void {
     if (!this.cacheManager || this.options.cache?.enabled === false) {
       return;
     }
 
     const interval = this.options.cache?.saveInterval ?? 5000;
 
-    this.cacheTimer = setInterval(() => {
-      this.saveToCache();
-    }, interval) as unknown as number;
+    resources.interval(() => {
+      if (this.lifecycle.emitter === emitter) this.saveToCache();
+    }, interval);
   }
 
   private cacheChunk(cacheChunkIndex: number, events: EventWithTime[]) {
@@ -1248,34 +1229,19 @@ export class SessionRecorder {
   }
 
   /**
-   * 清理定时器
+   * 先移交当前录制周期的定时器和监听器，再调用宿主清理方法。
    */
-  private clearChunkRetry(): void {
-    if (this.chunkRetry !== null) clearTimeout(this.chunkRetry);
-    this.chunkRetry = null;
-  }
-
-  private clearTimers(): void {
-    this.clearChunkRetry();
-    if (this.cacheTimer) {
-      clearInterval(this.cacheTimer);
-      this.cacheTimer = null;
-    }
-    if (this.maxDurationTimer) {
-      clearTimeout(this.maxDurationTimer);
-      this.maxDurationTimer = null;
-    }
-    if (this.chunkTimer) {
-      clearInterval(this.chunkTimer);
-      this.chunkTimer = null;
-    }
+  private clearCaptureResources(): void {
+    const resources = this.resources;
+    this.resources = undefined;
+    this.unloadHandler = this.visibilityHandler = null;
+    resources?.close();
   }
 
   /**
    * 使用 pagehide 替代 beforeunload：移动端 WebView 更可靠，且不阻止 bfcache
    */
-  private registerUnloadHandler(): void {
-    const emitter = this.lifecycle.emitter;
+  private registerUnloadHandler(resources: RecordingResources, emitter: symbol): void {
     this.unloadHandler = () => {
       if (emitter !== this.lifecycle.emitter || this.status !== 'recording' || this.events.length === 0) return;
 
@@ -1321,7 +1287,8 @@ export class SessionRecorder {
       this.log('Page hide, saved to cache');
     };
 
-    window.addEventListener('pagehide', this.unloadHandler);
+    resources.listen(window, 'pagehide', this.unloadHandler);
+    if (this.lifecycle.emitter !== emitter) return;
 
     if (this.options.saveOnVisibilityHidden === true) {
       this.visibilityHandler = () => {
@@ -1331,21 +1298,7 @@ export class SessionRecorder {
           this.log('Visibility hidden, saved to cache');
         }
       };
-      document.addEventListener('visibilitychange', this.visibilityHandler);
-    }
-  }
-
-  /**
-   * 移除卸载处理
-   */
-  private unregisterUnloadHandler(): void {
-    if (this.unloadHandler) {
-      window.removeEventListener('pagehide', this.unloadHandler);
-      this.unloadHandler = null;
-    }
-    if (this.visibilityHandler) {
-      document.removeEventListener('visibilitychange', this.visibilityHandler);
-      this.visibilityHandler = null;
+      resources.listen(document, 'visibilitychange', this.visibilityHandler);
     }
   }
 
@@ -1689,7 +1642,7 @@ export class SessionRecorder {
       const stop = this.stopRecordingFn;
       this.stopRecordingFn = null;
       this.lifecycle.emitter = null;
-      this.clearTimers();
+      this.clearCaptureResources();
       this.resetState();
       refreshViews(this);
       try { access?.signal.removeEventListener('abort', this.revokeLocal); } catch { /* detached */ }
@@ -1699,9 +1652,7 @@ export class SessionRecorder {
     if (this.cacheManager instanceof RecordingCache) this.cacheManager.dispose(this.cacheWrite, this.switchingWrites);
     this.uploads.cancel();
     this.detachRecording();
-    this.clearTimers();
-    this.stopRouteTracking();
-    this.unregisterUnloadHandler();
+    this.clearCaptureResources();
     this.setStatus('stopped');
     this.resetState();
     refreshViews(this);

@@ -287,3 +287,60 @@ it('does not turn a storage read fault into a new owner or expose a deleted entr
   expect(queue.emit(change(2, true))).toBe(false);
   expect(createSegments(options).status()).toBe('closed');
 });
+
+it.each(['decline', 'throw', 'digest', 'erase-failed', 'recover'])(
+  'retires storage on withdrawal inside a failing %s operation',
+  mode => {
+    const { options, get, queue: writer } = fixture();
+    for (const e of [meta, first, change(1)]) expect(writer.emit(e)).toBe(true);
+    writer.dispose();
+    let permitted = true;
+    let blockErase = mode === 'erase-failed';
+    let failing = mode === 'recover';
+    const deleted = '{"deleted":true}';
+    let erasures = 0;
+    const queue = createSegments({
+      ...options,
+      permitted: () => permitted,
+      storage: {
+        read() {
+          if (mode === 'recover' && failing) {
+            failing = permitted = false;
+            throw Error('unavailable during recovery');
+          }
+          return get();
+        },
+        replace(key, previous, next) {
+          if (next === deleted) {
+            erasures++;
+            return !blockErase && options.storage.replace(key, previous, next);
+          }
+          permitted = false;
+          if (mode === 'decline') return false;
+          options.storage.replace(key, previous, next);
+          throw Error('unconfirmed write');
+        },
+      },
+      sha256(bytes) {
+        if (mode === 'digest') {
+          permitted = false;
+          throw Error('digest unavailable');
+        }
+        return hash(bytes);
+      },
+    });
+    if (mode !== 'recover' && mode !== 'digest') {
+      expect(queue.acknowledge({ ...receipt, ...queue.peek()! })).toBe(false);
+    }
+    expect(queue.status()).toBe('closed');
+    expect(erasures).toBe(1);
+    if (blockErase) {
+      expect(get()).not.toBe(deleted);
+      blockErase = false;
+      expect(queue.erase()).toBe(true);
+    }
+    expect(get()).toBe(deleted);
+    permitted = true;
+    expect(queue.peek()).toBeUndefined();
+  },
+);

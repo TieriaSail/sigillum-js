@@ -584,10 +584,14 @@ describe('SessionRecorder', () => {
       recorder = new SessionRecorder({ ...base, onUpload: send, beforeUpload: prepare });
       const db = (recorder as any).cacheManager;
       await db.dbReady;
-      await vi.waitFor(async () => expect(await db.getSessionChunks(id)).toHaveLength(0));
+      // Reading an empty store can race the separate deletion verification
+      // transaction. Wait for both that transaction and marker retirement.
+      await vi.waitFor(async () => {
+        expect(await db.getSessionChunks(id)).toHaveLength(0);
+        expect(Object.keys(localStorage)).toEqual(originalKeys);
+      });
       expect(send).not.toHaveBeenCalled();
       expect(prepare).not.toHaveBeenCalled();
-      expect(Object.keys(localStorage)).toEqual(originalKeys);
     });
 
 
@@ -2938,7 +2942,7 @@ describe('SessionRecorder', () => {
       recorder.start();
       recorder.pause();
 
-      // pause 调用了 stopRouteTracking，应移除 popstate 监听
+      // pause 应移除 popstate 监听
       expect(removeSpy).toHaveBeenCalledWith('popstate', expect.any(Function));
       removeSpy.mockRestore();
     });
@@ -3481,7 +3485,7 @@ describe('SessionRecorder', () => {
       // 崩溃：全部已上传，但 deleteSession 未执行
       (recorder1 as any).stopRecordingFn?.();
       (recorder1 as any).stopRecordingFn = null;
-      (recorder1 as any).clearTimers();
+      (recorder1 as any).clearCaptureResources();
       (recorder1 as any).setStatus('stopped');
 
       onUpload.mockClear();
@@ -3539,7 +3543,7 @@ describe('SessionRecorder', () => {
       // 崩溃
       (recorder1 as any).stopRecordingFn?.();
       (recorder1 as any).stopRecordingFn = null;
-      (recorder1 as any).clearTimers();
+      (recorder1 as any).clearCaptureResources();
       (recorder1 as any).setStatus('stopped');
 
       onUpload.mockClear();
@@ -3964,7 +3968,7 @@ describe('SessionRecorder', () => {
       // 模拟崩溃：销毁 recorder 但不清理 IndexedDB
       (recorder1 as any).stopRecordingFn?.();
       (recorder1 as any).stopRecordingFn = null;
-      (recorder1 as any).clearTimers();
+      (recorder1 as any).clearCaptureResources();
       (recorder1 as any).setStatus('stopped');
 
       // 第二步：创建新 recorder，触发恢复
@@ -4026,7 +4030,7 @@ describe('SessionRecorder', () => {
       // 崩溃：未上传任何 chunk
       (recorder1 as any).stopRecordingFn?.();
       (recorder1 as any).stopRecordingFn = null;
-      (recorder1 as any).clearTimers();
+      (recorder1 as any).clearCaptureResources();
       (recorder1 as any).setStatus('stopped');
 
       onUpload.mockClear();
@@ -4088,7 +4092,7 @@ describe('SessionRecorder', () => {
       // 崩溃
       (recorder1 as any).stopRecordingFn?.();
       (recorder1 as any).stopRecordingFn = null;
-      (recorder1 as any).clearTimers();
+      (recorder1 as any).clearCaptureResources();
       (recorder1 as any).setStatus('stopped');
 
       const recorder2 = new SessionRecorder({
@@ -4193,7 +4197,7 @@ describe('SessionRecorder', () => {
       // 崩溃
       (recorder1 as any).stopRecordingFn?.();
       (recorder1 as any).stopRecordingFn = null;
-      (recorder1 as any).clearTimers();
+      (recorder1 as any).clearCaptureResources();
       (recorder1 as any).setStatus('stopped');
 
       const recorder2 = new SessionRecorder({

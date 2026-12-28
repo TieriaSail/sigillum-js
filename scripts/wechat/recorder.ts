@@ -26,8 +26,12 @@ export function replace(target: object, key: string, expected: Function, wrap: (
       if (current?.value === fn) Object.defineProperty(target, key, { ...current, value: expected });
     } catch { /* inert after revocation */ }
   };
-  try { Object.defineProperty(target, key, { ...slot, value: fn }); }
-  catch (error) {
+  try {
+    Object.defineProperty(target, key, { ...slot, value: fn });
+    // A proxy may report success while ignoring or replacing the write.
+    // Verify only the data descriptor, without invoking a host accessor.
+    if (own(target, key)?.value !== fn) throw Error('not installed');
+  } catch (error) {
     // Hosts may accept a write before signalling failure.
     restore();
     throw error;

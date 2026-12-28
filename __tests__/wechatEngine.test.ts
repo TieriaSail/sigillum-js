@@ -265,3 +265,35 @@ it('rejects backend output before a session has actually started', () => {
   expect(events).toHaveLength(0);
   expect(closes).toBe(1);
 });
+
+it.each(['ignored', 'replaced'])('checks the installed setData before reading data when a host write is %s', mode => {
+  let dataReads = 0, outputs = 0;
+  const original = function (this: unknown, input: unknown) { return [this, input]; };
+  const page = new Proxy({ data: source(), setData: original }, {
+    defineProperty(target, key, slot) {
+      if (key === 'setData' && slot.value !== original) {
+        if (mode === 'replaced') {
+          target.setData = function (this: unknown, input: unknown) {
+            return Reflect.apply(slot.value, this, [input]);
+          };
+        }
+        return true;
+      }
+      return Reflect.defineProperty(target, key, slot);
+    },
+    getOwnPropertyDescriptor(target, key) {
+      if (key === 'data') dataReads++;
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+  });
+  const handle = createRecorder(alternate, templateMap)({ templateMap, permitted, emit() { outputs++; } });
+  try {
+    expect(handle.observe(page, original)).toBe(false);
+    expect(handle.status()).toBe('gap');
+    const patch = { active: false };
+    const result = page.setData(patch);
+    expect(result[0]).toBe(page);
+    expect(result[1]).toBe(patch);
+    expect([outputs, dataReads]).toEqual([0, 0]);
+  } finally { handle(); }
+});

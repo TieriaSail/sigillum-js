@@ -173,6 +173,36 @@ function checkReceipts(events) {
 }
 checkReceipts(events);
 
+// A storage adapter can commit, revoke and throw before returning to us.
+for (const reject of [false, true]) {
+  let disk = null, granted = true, withdrawing = false;
+  const queue = createSegments({
+    version: 3, scope: 'sample', recordingId: 'close', identityEpoch: 1, policyVersion: 'p',
+    permitted: () => granted,
+    sha256: bytes => createHash('sha256').update(bytes).digest('hex'),
+    storage: {
+      read: () => disk,
+      replace(key, expected, next) {
+        if (expected !== disk) return false;
+        if (withdrawing && granted) {
+          granted = false;
+          if (reject) return false;
+          disk = next;
+          throw Error('interrupted');
+        }
+        disk = next;
+        return true;
+      },
+    },
+  });
+  for (const event of events.slice(0, 2)) assert.ok(queue.emit(event));
+  assert.ok(queue.flush() && queue.emit(events[2]));
+  withdrawing = true;
+  assert.equal(queue.flush(), false);
+  assert.equal(queue.status(), 'closed');
+  assert.equal(disk, '{"deleted":true}');
+}
+
 // Both module systems must agree on ownership and preserve native callback behavior.
 const original = page.setData;
 const yes = () => true;
@@ -185,6 +215,13 @@ const options = {
   componentsPermitted: yes,
   emit: () => true,
 };
+const refused = createRecorder(options);
+const ignored = new Proxy(page, { defineProperty: () => true });
+assert.equal(refused.observe(ignored, original), false);
+assert.equal(refused.status(), 'gap');
+assert.equal(page.setData, original);
+refused();
+
 const first = createRecorder(options),
   other = cjs.createRecorder(options);
 assert.ok(first.observe(page, original));

@@ -142,6 +142,9 @@ export function createSegments(options: Options) {
       const result = fn();
       return allowed() ? result : undefined;
     } catch {
+      // A failing adapter may have revoked access or changed disk before
+      // throwing. Retire the writer and attempt deletion even on this path.
+      if (!allowed()) return;
       state = 'gap';
       tree = undefined;
       surfaces = undefined;
