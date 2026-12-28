@@ -14,7 +14,7 @@ export const output = resolve('.release-candidate');
 export const archive = join(output, 'package.tgz');
 export const engines = ['chromium', 'firefox', 'webkit'];
 export const scenarios = ['start-stop', 'retry', 'two-tab-cache', 'local-structure', 'ui-replay', 'action-replay',
-  'upgrade-2.1.0-beta.5', 'upgrade-2.1.0-beta.6', 'framework-owners', 'resource-lifecycle'];
+  'upgrade-2.1.0-beta.5', 'upgrade-2.1.0-beta.6', 'framework-owners', 'resource-lifecycle', 'session-boundaries'];
 const ci = process.env.GITHUB_ACTIONS === 'true';
 
 function source() {

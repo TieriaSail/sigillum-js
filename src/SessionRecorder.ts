@@ -42,6 +42,9 @@ import type {
 import { SIGILLUM_SCHEMA_VERSION, SDK_VERSION } from './types';
 import type { CacheManager } from './CacheManager';
 import { activeRecorders, claimCache, inUse } from './cacheOwnership';
+import { RecordingActivity, RRWEB_EVENT_TYPE, INCREMENTAL_SOURCE } from './recording/Activity';
+import { readOptional, collectMetadata, environmentReader } from './recording/Environment';
+import { buildRrwebOptions } from './recording/RrwebOptions';
 import { RecordingLifecycle } from './recording/Lifecycle';
 import { RecordingIdentity } from './recording/Identity';
 import { CacheJournal, RecordingCache } from './recording/CacheJournal';
@@ -87,173 +90,6 @@ const DEFAULT_OPTIONS: Partial<SessionRecorderOptions> = {
   },
 };
 
-// ==================== rrweb 事件类型常量 ====================
-// https://github.com/rrweb-io/rrweb/blob/master/packages/types/src/index.ts
-const RRWEB_EVENT_TYPE = {
-  DomContentLoaded: 0,
-  Load: 1,
-  FullSnapshot: 2,
-  IncrementalSnapshot: 3,
-  Meta: 4,
-  Custom: 5,
-  Plugin: 6,
-} as const;
-
-// IncrementalSource 子类型
-const INCREMENTAL_SOURCE = {
-  Mutation: 0,
-  MouseMove: 1,
-  MouseInteraction: 2,
-  Scroll: 3,
-  ViewportResize: 4,
-  Input: 5,
-  TouchMove: 6,
-  MediaInteraction: 7,
-  StyleSheetRule: 8,
-  CanvasMutation: 9,
-  Font: 10,
-  Log: 11,
-  Drag: 12,
-  StyleDeclaration: 13,
-  Selection: 14,
-  AdoptedStyleSheet: 15,
-} as const;
-
-// MouseInteraction 子类型
-const MOUSE_INTERACTION = {
-  MouseUp: 0,
-  MouseDown: 1,
-  Click: 2,
-  ContextMenu: 3,
-  DblClick: 4,
-  Focus: 5,
-  Blur: 6,
-  TouchStart: 7,
-  TouchMove_Departed: 8,
-  TouchEnd: 9,
-  TouchCancel: 10,
-} as const;
-
-// PointerType（rrweb 以数字枚举发出，非字符串）
-const POINTER_TYPE = {
-  Mouse: 0,
-  Pen: 1,
-  Touch: 2,
-} as const;
-
-// rrweb can serialize a default value instead of the empty live value.
-// Redact that fallback on serialized nodes before user processors and packFn.
-// Leave the host controls and nonempty values from maskInputFn untouched.
-function guardFormDefaults(
-  all: boolean,
-  masks: Record<string, boolean | undefined>,
-  passwords: WeakSet<object>,
-) {
-  // rrweb's built-in "all" list omits these input types. In particular
-  // the checkbox/radio observer copies values even when only checked changes.
-  const extraTypes = new Set(['hidden', 'checkbox', 'radio', 'file', 'button', 'submit', 'reset', 'image']);
-
-  function lookup(id: number): HTMLInputElement | null {
-    try { return record.mirror?.getNode(id) as HTMLInputElement | null; }
-    catch { return null; }
-  }
-
-  function needsFallback(field: HTMLInputElement | null, type: string): boolean {
-    if (all && extraTypes.has(type)) return true;
-    if (!field || !masks.password || !passwords.has(field)) return false;
-    // A synchronous change event can beat rrweb's MutationObserver when a
-    // password is revealed. Keep the original protection across that gap.
-    return type !== 'password' && !field.hasAttribute('data-rr-is-password') &&
-      (!all && !masks[type]);
-  }
-
-  function redact(recorded: Record<string, unknown>, key: string): void {
-    const value = recorded[key];
-    if (typeof value === 'string') recorded[key] = '*'.repeat(value.length);
-  }
-
-  function protectChange(id: number, data: Record<string, any>, key: string): void {
-    if (typeof data[key] !== 'string') return;
-    try {
-      const field = lookup(id);
-      if (!field) {
-        if (all || masks.password) redact(data, key);
-        return;
-      }
-      const type = field.type;
-      if (type === 'password') passwords.add(field);
-      if (needsFallback(field, type)) redact(data, key);
-    } catch { redact(data, key); }
-  }
-
-  function process(root: any): void {
-    const pending = [root];
-    while (pending.length) {
-      const node = pending.pop();
-      if (!node) continue;
-      const attrs = node.attributes;
-      const tag = node.tagName;
-      if (attrs && (tag === 'input' || tag === 'textarea')) {
-        const type = 'data-rr-is-password' in attrs ? 'password' : String(attrs.type || 'text').toLowerCase();
-        const field = lookup(node.id);
-        if (field && type === 'password') passwords.add(field);
-        try {
-          if (tag === 'input' && needsFallback(field, type)) redact(attrs, 'value');
-        } catch { redact(attrs, 'value'); }
-        if (all || masks[tag] || (tag === 'input' && masks[type])) {
-          if (attrs.value) {
-            try { if (!field?.value) attrs.value = ''; }
-            catch { attrs.value = ''; }
-          }
-          if (tag === 'textarea') {
-            for (const child of node.childNodes ?? []) {
-              if (typeof child.textContent === 'string') child.textContent = '';
-            }
-          }
-        }
-      }
-      for (const child of node.childNodes ?? []) pending.push(child);
-    }
-  }
-
-  return {
-    name: 'sigillum/form-defaults',
-    options: {},
-    eventProcessor(event: EventWithTime) {
-      if (event.type === RRWEB_EVENT_TYPE.FullSnapshot) process(event.data?.node);
-      if (event.type !== RRWEB_EVENT_TYPE.IncrementalSnapshot) return event;
-      if (event.data?.source === INCREMENTAL_SOURCE.Input) {
-        protectChange(event.data.id, event.data, 'text');
-      } else if (event.data?.source === INCREMENTAL_SOURCE.Mutation) {
-        for (const addition of event.data.adds ?? []) process(addition.node);
-        for (const change of event.data.attributes ?? []) {
-          if (change.attributes) protectChange(change.id, change.attributes, 'value');
-        }
-      }
-      return event;
-    },
-  };
-}
-
-// Optional host properties may be unavailable or throw in embedded browsers.
-// Read them independently so a metadata failure cannot block a cache owner write.
-function readOptional<T>(read: () => T, fallback: T): T {
-  try { return read() ?? fallback; }
-  catch { return fallback; }
-}
-
-function recordingEnvironment() {
-  return {
-    url: readOptional(() => window.location.href, ''),
-    userAgent: readOptional(() => navigator.userAgent, ''),
-    screenResolution: readOptional(() => `${window.screen.width}x${window.screen.height}`, ''),
-    viewport: {
-      width: readOptional(() => window.innerWidth, 0),
-      height: readOptional(() => window.innerHeight, 0),
-    },
-  };
-}
-
 /**
  * SessionRecorder 类
  */
@@ -293,16 +129,9 @@ export class SessionRecorder {
   private readonly switchingWrites = new Set<Promise<void>>();
 
 
-  // ========== 路由追踪 ==========
-  private routeChanges: RouteChange[] = [];
-  private currentUrl: string = '';
-
-  // ========== 行为统计 ==========
-  private clickCount: number = 0;
-  private touchClickCount: number = 0;
-  private inputCount: number = 0;
-  private scrollCount: number = 0;
-  private selectionCount: number = 0;
+  private activity = new RecordingActivity();
+  private preparing = false;
+  private readonly readEnvironment = environmentReader();
 
   // ========== 分段上传 ==========
   private uploads = new UploadQueue();
@@ -434,7 +263,7 @@ export class SessionRecorder {
     const prevStatus = this.status;
     if (!this.lifecycle.transition(newStatus)) return;
     if ((newStatus === 'recording' || newStatus === 'paused') && this.cacheManager) {
-      this.uploads.lease ??= claimCache(this.sessionId);
+      if (!this.acquireLease()) return;
     }
     if (newStatus === 'idle' || newStatus === 'stopped') {
       this.releaseCache();
@@ -492,29 +321,6 @@ export class SessionRecorder {
     return `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
   }
 
-  // ==================== 元数据采集 ====================
-
-  /**
-   * 自动采集会话元数据
-   */
-  private collectMetadata(): SessionMetadata {
-    const nav = readOptional(() => navigator as any, undefined);
-    const conn = readOptional(() => nav.connection || nav.mozConnection || nav.webkitConnection, undefined);
-
-    return {
-      title: readOptional(() => document.title, ''),
-      referrer: readOptional(() => document.referrer, ''),
-      language: readOptional(() => navigator.language, ''),
-      timezone: readOptional(() => Intl.DateTimeFormat().resolvedOptions().timeZone, ''),
-      connectionType: readOptional(() => conn?.type || 'unknown', 'unknown'),
-      connectionEffectiveType: readOptional(() => conn?.effectiveType || 'unknown', 'unknown'),
-      deviceMemory: readOptional(() => nav.deviceMemory || 0, 0),
-      hardwareConcurrency: readOptional(() => navigator.hardwareConcurrency || 0, 0),
-      touchSupport: readOptional(() => 'ontouchstart' in window || navigator.maxTouchPoints > 0, false),
-      devicePixelRatio: readOptional(() => window.devicePixelRatio || 1, 1),
-    };
-  }
-
   // ==================== SPA 路由追踪 ====================
 
   /**
@@ -523,7 +329,7 @@ export class SessionRecorder {
   private startRouteTracking(resources: RecordingResources, emitter: symbol): void {
     const url = readOptional(() => window.location.href, '');
     if (this.lifecycle.emitter !== emitter) return;
-    this.currentUrl = url;
+    this.activity.enter(url);
     const observe = () => {
       if (this.lifecycle.emitter !== emitter) return;
       try {
@@ -542,16 +348,8 @@ export class SessionRecorder {
    * 路由变化处理
    */
   private onRouteChange(newUrl: string): void {
-    if (newUrl === this.currentUrl) return;
-
-    const change: RouteChange = {
-      from: this.currentUrl,
-      to: newUrl,
-      timestamp: Date.now(),
-    };
-
-    this.routeChanges.push(change);
-    this.currentUrl = newUrl;
+    const change = this.activity.change(newUrl);
+    if (!change) return;
 
     // 同时作为 tag 记录，方便回放时定位
     try {
@@ -563,66 +361,10 @@ export class SessionRecorder {
     this.log('Route changed:', change.from, '->', change.to);
   }
 
-  // ==================== 行为统计 ====================
-
-  /**
-   * 分析事件并更新行为统计
-   */
-  private analyzeEvent(event: EventWithTime): void {
-    if (event.type !== RRWEB_EVENT_TYPE.IncrementalSnapshot) return;
-
-    const source = event.data?.source;
-
-    switch (source) {
-      case INCREMENTAL_SOURCE.MouseInteraction:
-        if (
-          event.data?.type === MOUSE_INTERACTION.Click ||
-          event.data?.type === MOUSE_INTERACTION.DblClick
-        ) {
-          this.clickCount++;
-          // rrweb 2.0+ 在交互事件上附带 pointerType（数字枚举：Mouse=0/Pen=1/Touch=2）
-          if (event.data?.pointerType === POINTER_TYPE.Touch) {
-            this.touchClickCount++;
-          }
-        }
-        break;
-      case INCREMENTAL_SOURCE.Input:
-        this.inputCount++;
-        break;
-      case INCREMENTAL_SOURCE.Scroll:
-        this.scrollCount++;
-        break;
-      case INCREMENTAL_SOURCE.Selection:
-        this.selectionCount++;
-        break;
-    }
-  }
-
-  /**
-   * 生成录制行为摘要
-   */
   private buildSummary(): RecordingSummary {
-    const visitedUrls = new Set<string>();
-    visitedUrls.add(this.currentUrl);
-    for (const rc of this.routeChanges) {
-      visitedUrls.add(rc.from);
-      visitedUrls.add(rc.to);
-    }
-
-    return {
-      // 累积总数（含已裁剪出内存的已上传事件），与 clickCount 等累积计数语义一致
-      totalEvents: this.eventBaseOffset + this.events.length,
-      clickCount: this.clickCount,
-      touchClickCount: this.touchClickCount,
-      selectionCount: this.selectionCount,
-      inputCount: this.inputCount,
-      scrollCount: this.scrollCount,
-      routeChangeCount: this.routeChanges.length,
-      routeChanges: this.getRouteChanges(),
-      tagCount: this.tags.length,
-      duration: this.lifecycle.duration(),
-      visitedUrls: Array.from(visitedUrls),
-    };
+    return this.activity.summary(
+      this.eventBaseOffset + this.events.length, this.tags.length, this.lifecycle.duration(),
+    );
   }
 
   // ==================== 分段上传 ====================
@@ -714,137 +456,57 @@ export class SessionRecorder {
     this.eventBaseOffset = trimAbs;
   }
 
-  // ==================== rrweb 配置构建 ====================
+  private appendEvent(emitter: symbol, event: EventWithTime): void {
+    if (emitter !== this.lifecycle.emitter) return;
+    try {
+      this.events.push(event);
+      this.activity.observe(event);
 
-  /**
-   * 构建 rrweb record() 的完整配置
-   */
-  private buildRrwebOptions(emitter: symbol): Record<string, any> {
-    const rrwebConfig = this.options.rrwebConfig || {};
-    const privacy = rrwebConfig.privacy || {};
-    const maskInputOptions = { ...privacy.maskInputOptions };
-    maskInputOptions.password ??= true;
-
-    const options: Record<string, any> = {
-      emit: (event: EventWithTime) => {
-        if (emitter !== this.lifecycle.emitter) return;
-        try {
-          this.events.push(event);
-          this.analyzeEvent(event);
-
-          // 事件数量上限保护
-          const maxEvents = this.options.maxEvents ?? 50000;
-          if (this.events.length >= maxEvents) {
-            this.log(`Max events (${maxEvents}) reached, stopping recording`);
-            this.stop().catch((err) => this.log('Error stopping after maxEvents:', err));
-            return;
-          }
-
-          this.options.onEventEmit?.(copyChunk(event), this.events.length);
-        } catch (err) {
-          this.log('Error in emit callback:', err);
-        }
-      },
-
-      // 快照配置
-      checkoutEveryNms: rrwebConfig.checkoutEveryNms ?? 5 * 60 * 1000,
-      checkoutEveryNth: rrwebConfig.checkoutEveryNth,
-
-      // Canvas
-      recordCanvas: rrwebConfig.recordCanvas || false,
-
-      // 采样策略
-      sampling: {
-        mousemove: rrwebConfig.recordMouseMove !== false
-          ? rrwebConfig.mouseMoveInterval ?? 50
-          : false,
-        scroll: rrwebConfig.recordScroll !== false
-          ? rrwebConfig.scrollInterval ?? 150
-          : 150,
-        input: rrwebConfig.recordInput !== false ? 'last' : undefined,
-        media: rrwebConfig.recordMedia !== false ? 800 : undefined,
-        canvas: rrwebConfig.canvasFPS || 0,
-      },
-
-      // ========== 隐私保护（完整透传）==========
-      blockClass: privacy.blockClass,
-      blockSelector: privacy.blockSelector,
-      maskTextClass: privacy.maskTextClass,
-      maskTextSelector: privacy.maskTextSelector,
-      maskTextFn: privacy.maskTextFn,
-      maskAllInputs: privacy.maskAllInputs,
-      maskInputOptions,
-      maskInputFn: privacy.maskInputFn,
-      ignoreClass: privacy.ignoreClass || 'rr-ignore',
-      ignoreSelector: privacy.ignoreSelector,
-
-      // ========== DOM 精简 ==========
-      slimDOMOptions: rrwebConfig.slimDOMOptions,
-
-      // ========== 资源内联 ==========
-      inlineStylesheet: rrwebConfig.inlineStylesheet !== false,
-      inlineImages: rrwebConfig.inlineImages || false,
-      collectFonts: rrwebConfig.collectFonts || false,
-
-      // ========== iframe ==========
-      recordCrossOriginIframes: rrwebConfig.recordCrossOriginIframes || false,
-      keepIframeSrcFn: rrwebConfig.keepIframeSrcFn,
-
-      // ========== 数据压缩 ==========
-      packFn: rrwebConfig.packFn,
-
-      // ========== 插件 ==========
-      plugins: [
-        guardFormDefaults(privacy.maskAllInputs === true, maskInputOptions, this.passwordFields),
-        ...(rrwebConfig.plugins ?? []),
-      ],
-
-      // ========== canvas 快照导出 ==========
-      dataURLOptions: rrwebConfig.dataURLOptions,
-
-      // ========== 录制时机 ==========
-      recordAfter: rrwebConfig.recordAfter,
-
-      // ========== 错误处理（默认转发到 onError，避免静默崩溃）==========
-      errorHandler: rrwebConfig.errorHandler ?? ((error: unknown) => {
-        this.emitError(error);
-        return true;
-      }),
-
-      // ========== 其他 ==========
-      userTriggeredOnInput: rrwebConfig.userTriggeredOnInput || false,
-      ignoreCSSAttributes: rrwebConfig.ignoreCSSAttributes,
-    };
-
-    // 清理 undefined 值，避免覆盖 rrweb 的默认值
-    Object.keys(options).forEach(key => {
-      if (options[key] === undefined) {
-        delete options[key];
+      // 事件数量上限保护
+      const maxEvents = this.options.maxEvents ?? 50000;
+      if (this.events.length >= maxEvents) {
+        this.log(`Max events (${maxEvents}) reached, stopping recording`);
+        this.stop().catch((err) => this.log('Error stopping after maxEvents:', err));
+        return;
       }
-    });
 
-    return options;
+      this.options.onEventEmit?.(copyChunk(event), this.events.length);
+    } catch (err) {
+      this.log('Error in emit callback:', err);
+    }
   }
 
   // ==================== 录制生命周期 ====================
 
-  private beginSession(): void {
-    forgetAutoStop(this);
-    const requested = this.status === 'idle' ? this.sessionId : '';
-    this.resetState();
-    const custom = requested && !inUse(requested);
-    this.sessionId = custom ? requested : this.generateSessionId();
-    if (custom && this.cacheManager instanceof RecordingCache) {
-      this.uploads.lease = this.cacheManager.claim(this.sessionId);
+  private beginSession(): boolean {
+    // Optional host getters may start, clear or destroy a recording. Do not
+    // restore metadata into a discarded session or start a second driver.
+    this.preparing = true;
+    try {
+      forgetAutoStop(this);
+      const requested = this.status === 'idle' ? this.sessionId : '';
+      this.resetState();
+      const owner = this.uploads;
+      const custom = requested && !inUse(requested);
+      this.sessionId = custom ? requested : this.generateSessionId();
+      if (custom && this.cacheManager instanceof RecordingCache) {
+        if (!this.acquireLease(this.cacheManager)) return false;
+      }
+      this.lifecycle.startClock();
+      const metadata = this.restricted ? null : collectMetadata();
+      if (this.disabled || owner !== this.uploads) return false;
+      this.identity.begin(metadata);
+      return true;
+    } finally {
+      this.preparing = false;
     }
-    this.lifecycle.startClock();
-    this.identity.begin(this.restricted ? null : this.collectMetadata());
   }
 
   /**
    * 开始录制
    */
   start(): void {
+    if (this.preparing) return;
     if (!this.isEnabled()) {
       this.log('Recording disabled');
       return;
@@ -868,13 +530,6 @@ export class SessionRecorder {
     }
     const resuming = this.status === 'paused';
 
-    // 如果是暂停状态，不重新初始化；否则清空上一次的数据
-    if (!resuming) {
-      this.beginSession();
-    } else {
-      this.lifecycle.resumeClock();
-    }
-
     // An object token can acquire a new identity in a reactive wrapper.
     const emitter = Symbol();
     active.add(record);
@@ -883,12 +538,24 @@ export class SessionRecorder {
       if (!released) active.delete(record);
       released = true;
     };
+    // Reserve this rrweb instance before reading any host metadata.
+    try {
+      if (resuming) this.lifecycle.resumeClock();
+      else if (!this.beginSession()) { release(); return; }
+    } catch (error) {
+      release();
+      this.emitError(error);
+      return;
+    }
     // rrweb processors run inside record(), before the stop handle exists.
     // Apply their controls before assigning any pending events to an owner.
     const applyControls = this.lifecycle.beginSetup();
     try {
       this.lifecycle.emitter = emitter;
-      const rrwebOptions = this.buildRrwebOptions(emitter);
+      const rrwebOptions = buildRrwebOptions(
+        this.options.rrwebConfig ?? {}, this.passwordFields,
+        event => this.appendEvent(emitter, event), error => this.emitError(error),
+      );
 
       // rrweb can emit synchronously before it returns its cleanup handle.
       // Deliver those events with a usable handle and an active cache lease.
@@ -939,6 +606,12 @@ export class SessionRecorder {
         return;
       }
       this.stopRecordingFn = finish;
+      // Initial callbacks can synchronously read or pause the session.
+      if (!this.restricted) {
+        const url = readOptional(() => window.location.href, '');
+        if (this.lifecycle.emitter !== emitter) return;
+        this.activity.enter(url);
+      }
       const buffered = initial;
       this.setStatus('recording', () => {
         // A callback can identify the user, add a tag or cause DOM events.
@@ -1087,7 +760,6 @@ export class SessionRecorder {
     const journal = this.journal;
     const writing = journal.writing;
     const closing = this.uploads;
-    closing.closing = true;
     // An in-flight identity write can invalidate an anonymous prefix.
     const cachedAtStop = writing && !journal.cachedUser && this.metadata?.user
       ? this.eventBaseOffset : Math.max(this.eventBaseOffset, journal.cached);
@@ -1096,6 +768,11 @@ export class SessionRecorder {
     const tail = cache && this.eventBaseOffset + this.events.length > 0
       ? this.cacheChunk(journal.next, this.events.slice(cachedAtStop - this.eventBaseOffset))
       : null;
+    // A host property may have closed or replaced this recording while
+    // building the tail. Its new owner must keep its own status and lease.
+    if (closing !== this.uploads || closing.closing || this.disabled || !this.lifecycle.live) return;
+    closing.closing = true;
+    if (owner !== this.identity.revision) switching = true;
     const finalUpload = !switching && this.uploadFn && (this.events.length > 0 || this.uploads.index > 0)
       ? this.uploadChunk(true) : null;
     this.setStatus('stopped');
@@ -1141,7 +818,7 @@ export class SessionRecorder {
       const next = this.identity.pending;
       this.closeForSwitch();
       if (this.disabled || this.getStatus() !== 'stopped' || this.identity.pending !== next) return;
-      this.beginSession();
+      if (!this.beginSession()) return;
     }
     this.lifecycle.pauseClock();
     this.setStatus('paused');
@@ -1183,7 +860,7 @@ export class SessionRecorder {
       events,
       tags: [...this.tags],
       startTime: this.startTime,
-      ...recordingEnvironment(),
+      ...this.readEnvironment(),
       updatedAt: Date.now(),
       lastChunkEventIndex: this.uploads.confirmed,
       chunkIndex: this.uploads.index,
@@ -1324,9 +1001,24 @@ export class SessionRecorder {
     });
   }
 
+  private acquireLease(cache?: RecordingCache): boolean {
+    const owner = this.uploads;
+    if (owner.lease) return true;
+    const id = this.sessionId;
+    const lease = cache ? cache.claim(id) : claimCache(id);
+    // Even reading navigator.locks may retire this recorder synchronously.
+    if (owner !== this.uploads || id !== this.sessionId || this.disabled) {
+      lease.release();
+      return false;
+    }
+    owner.lease = lease;
+    return true;
+  }
+
   private releaseCache(): void {
     const { lease, closing } = this.uploads;
     if (!lease || closing) return;
+    this.uploads.lease = undefined;
     if (this.cacheWrite) void this.cacheWrite.then(lease.release, lease.release);
     else lease.release();
   }
@@ -1342,13 +1034,7 @@ export class SessionRecorder {
     this.sessionId = '';
     this.lifecycle.reset();
     this.identity.clearSession();
-    this.routeChanges = [];
-    this.currentUrl = '';
-    this.clickCount = 0;
-    this.touchClickCount = 0;
-    this.inputCount = 0;
-    this.scrollCount = 0;
-    this.selectionCount = 0;
+    this.activity = new RecordingActivity();
     this.uploads = new UploadQueue();
     this.journal = new CacheJournal();
     this.eventBaseOffset = 0;
@@ -1375,7 +1061,7 @@ export class SessionRecorder {
    */
   setSessionId(id: string): void {
     if (this.restricted) return;
-    if (this.status === 'idle' && !this.lifecycle.controls) {
+    if (this.status === 'idle' && !this.preparing && !this.lifecycle.controls) {
       if (this.sessionId === id) return;
       this.sessionId = id;
       refreshViews(this);
@@ -1423,7 +1109,7 @@ export class SessionRecorder {
       this.closeForSwitch();
       if (this.disabled || this.getStatus() !== 'stopped' || this.identity.pending !== identity) return;
       if (paused) {
-        this.beginSession();
+        if (!this.beginSession()) return;
         this.lifecycle.pauseClock();
         this.setStatus('paused');
       } else {
@@ -1492,7 +1178,7 @@ export class SessionRecorder {
    * 获取路由变化历史
    */
   getRouteChanges(): RouteChange[] {
-    return this.routeChanges.map(change => ({ ...change }));
+    return this.activity.routes();
   }
 
   /**
@@ -1589,6 +1275,11 @@ export class SessionRecorder {
         },
       };
     }
+    // Snapshot optional host fields before copying any private data. A
+    // getter can synchronously replace a session, even with the same ID.
+    const owner = this.uploads;
+    const environment = this.readEnvironment();
+    if (owner !== this.uploads || this.disabled) return null;
     const recording: RawRecordingData = {
       sessionId: this.sessionId,
       events: copyChunk(this.events),
@@ -1596,17 +1287,19 @@ export class SessionRecorder {
       endTime: this.endTime,
       duration: this.endTime - this.startTime,
       tags: copyChunk(this.tags),
-      ...recordingEnvironment(),
+      ...environment,
       metadata: this.getMetadata() || undefined,
       summary: this.buildSummary(),
     };
 
+    const exportedAt = Date.now();
+    if (owner !== this.uploads || this.disabled) return null;
     return {
       sigillum: true,
       schemaVersion: SIGILLUM_SCHEMA_VERSION,
       source: 'web',
       sdkVersion: SDK_VERSION,
-      exportedAt: Date.now(),
+      exportedAt,
       recording,
     };
   }

@@ -71,3 +71,47 @@ export async function verifyResources(SessionRecorder) {
     window.addEventListener = add;
   }
 }
+
+// Exercise real rrweb startup and history callbacks in the installed package.
+export async function verifySessionBoundaries(SessionRecorder) {
+  const check = (ok, reason) => { if (!ok) throw Error(reason); };
+  const original = location.href;
+  const descriptor = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+  let first;
+  const recorder = new SessionRecorder({
+    cache: { enabled: false }, maxDuration: 0,
+    onEventEmit() { first ??= recorder.getSummary()?.visitedUrls; },
+  });
+  try {
+    recorder.identify('first');
+    recorder.start();
+    check(first?.length === 1 && first[0] === original, 'Initial URL missing');
+    recorder.pause();
+    history.pushState(null, '', '#skipped');
+    history.replaceState(null, '', '#current');
+    recorder.resume();
+    const summary = recorder.getSummary();
+    check(summary.visitedUrls.length === 2 && summary.visitedUrls[0] === location.href &&
+      summary.visitedUrls[1] === original && summary.routeChangeCount === 0, 'Paused navigation recorded');
+    await recorder.stop();
+    check(recorder.exportRecording()?.recording.metadata.user.userId === 'first', 'Missing original user');
+    const previous = recorder.getSessionId();
+    let reads = 0;
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      get() {
+        if (++reads === 1) { recorder.identify('second'); recorder.start(); }
+        return 'browser';
+      },
+    });
+    const exported = recorder.exportRecording();
+    check(reads > 0 && exported === null, 'Export crossed session boundary');
+    check(recorder.getStatus() === 'recording' && recorder.getSessionId() !== previous &&
+      recorder.getMetadata()?.user?.userId === 'second', 'Replacement session lost');
+  } finally {
+    if (descriptor) Object.defineProperty(navigator, 'userAgent', descriptor);
+    else Reflect.deleteProperty(navigator, 'userAgent');
+    recorder.destroy();
+    history.replaceState(null, '', original);
+  }
+}

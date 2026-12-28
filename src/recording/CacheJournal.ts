@@ -10,13 +10,17 @@ import type { EventWithTime } from '../types';
 export class RecordingCache extends CacheManager {
   claim(id: string): CacheLease {
     const lease = claimCache(id);
+    let released = false;
     return {
       ready: Promise.resolve(lease.ready).then(async granted => {
-        if (!granted || !await this.unusedSession(id)) return false;
+        if (released || !granted || !await this.unusedSession(id) || released) return false;
         unconfirmedDeletes().delete(id);
         return true;
       }),
-      release: lease.release,
+      release() {
+        released = true;
+        lease.release();
+      },
     };
   }
 
@@ -125,6 +129,9 @@ export class CacheJournal {
     this.reserved = end;
     const index = this.next++;
     const chunk = writer.makeRow(index, delta);
+    // Host metadata is optional but can synchronously invalidate this
+    // journal. Never enqueue an obsolete write behind the closing tail.
+    if (this.stopped || !writer.current()) return;
     const ready = lease?.ready ?? true;
     const save = (granted: boolean) => {
       if (!granted) return Promise.reject(new Error('Recording cache busy'));
@@ -158,6 +165,7 @@ export class CacheJournal {
   bind(cache: CacheManager, writer: Writer): void {
     if (!this.reserved || this.stopped) return;
     const marker = writer.makeRow(this.next++, []);
+    if (this.stopped || !writer.current()) return;
     const writing = Promise.resolve(this.writing).then(async () => {
       const user = marker.metadata?.user;
       if (!this.cached || !user) return;

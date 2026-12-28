@@ -59,12 +59,13 @@ try {
     });
     try {
       await page.goto('https://example.invalid/');
-      if (scenario === 'resource-lifecycle') {
-        await page.evaluate(async () => {
+      if (scenario === 'resource-lifecycle' || scenario === 'session-boundaries') {
+        await page.evaluate(async test => {
           const { SessionRecorder } = await import('/sdk.js');
-          const { verifyResources } = await import('/resources.mjs');
-          await verifyResources(SessionRecorder);
-        });
+          const { verifyResources, verifySessionBoundaries } = await import('/resources.mjs');
+          const verify = test === 'resource-lifecycle' ? verifyResources : verifySessionBoundaries;
+          await verify(SessionRecorder);
+        }, scenario);
         assert.deepEqual(errors, []);
         passed.push(scenario);
         continue;
