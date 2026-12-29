@@ -27,9 +27,9 @@ const digest = file => createHash('sha256').update(readFileSync(file)).digest('h
 const aemeath = JSON.parse(readFileSync(join(partner,'manifest.json'),'utf8'));
 assert.deepEqual(aemeath, {
   schemaVersion:1, name:'aemeath-js', version:'3.0.0-beta.1', workspaceClean:true,
-  commit:'284fd4e17363aa35ae9deacc186db5ffa8b0e332',
+  commit:'c1ff26d6d19ff6e16dec623257058f549ef1266f',
   lockHash:'15e8c9be787df50a87d05b7498f750337cb3d7a7dfed90eab56c50774634c61d',
-  archiveHash:'e41c1594e9a99a89ca37b8270b3b10677dd002804bf4c9f56aea2730b813d41f',
+  archiveHash:'4675e2319a08490264929f8d0f5d205d385c2c7f6d73083f86abea2fa7050ceb',
 });
 assert.equal(digest(packed), aemeath.archiveHash);
 const dir = join(output,'joint');
@@ -42,10 +42,13 @@ await buildViewer(dir, entry);
 const viewer = join(dir,'standalone.html');
 const modules = new Map([
   ['/s/observation.js',sdk],
+  ['/s/index.js',extract(archive,'index.js')],
+  ['/rrweb.js',readFileSync('node_modules/rrweb/dist/rrweb.js')],
+  ['/remount.mjs',readFileSync('scripts/browser/remount.mjs')],
   ...['scripts/browser/joint-host.mjs','scripts/browser/business.mjs','examples/offline/rollout.mjs'].map(path => ['/' + path,readFileSync(path)]),
 ]);
 for (const file of execFileSync('tar',['-tzf',packed],{ encoding:'utf8' }).split('\n')) {
-  const match = /^package\/dist\/((?:observation|chunk-[\w-]+)\.js)$/.exec(file);
+  const match = /^package\/dist\/((?:observation|core\/Logger|plugins\/(?:OfflinePersistencePlugin|UploadPlugin)|chunk-[\w-]+)\.js)$/.exec(file);
   if (match) modules.set('/a/' + match[1],extract(packed,match[1]));
 }
 // Separate from both packages. Load only the pinned compiler, recorder and
@@ -200,7 +203,7 @@ async function verifyWechat(page) {
 const { default: playwright } = await import('playwright');
 const origin = 'https://example.invalid';
 const pageHTML = '<!doctype html><button>Refresh</button><main></main>';
-const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history','wechat-scenes','wechat-subpaths','business','wechat-layout'];
+const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history','wechat-scenes','wechat-subpaths','business','wechat-layout','remount'];
 
 async function layout(page, engine) {
   await page.goto(origin+'/');
@@ -228,6 +231,29 @@ async function layout(page, engine) {
   }, nativeVisits);
   assert.deepEqual(actual,[0,1,2,1,0].map(n=>[n,'teal','mist','ink','paper',[8,10,11][n]+'px',50,90]));
   writeFileSync(join(dir,engine+'-layout.json'),JSON.stringify(actual));
+}
+
+async function checkRemount(page, engine) {
+  const rows = [];
+  for (const mode of ['none', 'logging', 'replay', 'both']) {
+    await page.goto(origin + '/');
+    const result = await page.evaluate(async mode => {
+      const { remount } = await import('/remount.mjs');
+      const logging = mode === 'logging' || mode === 'both' ? {
+        ...await import('/a/core/Logger.js'),
+        ...await import('/a/plugins/OfflinePersistencePlugin.js'),
+        ...await import('/a/plugins/UploadPlugin.js'),
+      } : undefined;
+      const SessionRecorder = mode === 'replay' || mode === 'both'
+        ? (await import('/s/index.js')).SessionRecorder : undefined;
+      return remount({ logging, SessionRecorder });
+    }, mode);
+    assert.deepEqual(result.trace, ['Saved 1', '#after-1', 'Saved 2', '#after-2']);
+    assert.equal(result.persisted, mode === 'logging' || mode === 'both' ? 2 : 0);
+    assert.equal(result.sessions, mode === 'replay' || mode === 'both' ? 2 : 0);
+    rows.push({ mode, ...result });
+  }
+  writeFileSync(join(dir, engine + '-remount.json'), JSON.stringify(rows, null, 2) + '\n');
 }
 
 async function business(page, engine) {
@@ -368,6 +394,10 @@ for (const engine of engines) {
             if (url.pathname === '/checkout') return route.fulfill({ status:503,body:'unavailable' });
             if (url.pathname === '/missing.png') return route.fulfill({ status:404,body:'' });
           }
+          if (test === 'remount' && url.pathname === '/') return route.fulfill({
+            contentType:'text/html',
+            body:'<!doctype html><script type="importmap">{"imports":{"rrweb":"/rrweb.js"}}</script><main></main>',
+          });
           if (url.pathname === '/') return route.fulfill({ contentType:'text/html',body:pageHTML });
           if (modules.has(url.pathname)) return route.fulfill({ contentType:'text/javascript',body:modules.get(url.pathname) });
         }
@@ -382,6 +412,7 @@ for (const engine of engines) {
         else if (test === 'wechat-subpaths') await verifyScenes(page,engine,true);
         else if (test === 'wechat-layout') await layout(page,engine);
         else if (test === 'business') await business(page,engine);
+        else if (test === 'remount') await checkRemount(page,engine);
         else files = await host(page,test);
         assert.deepEqual(errors,[]);
         passed.push(test);
