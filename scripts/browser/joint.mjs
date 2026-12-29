@@ -14,6 +14,7 @@ import { sample as sceneSample } from '../../examples/wechat/surfaces/replay.mjs
 import { historicalFile } from '../wechat/history/check.mjs';
 import { scrollSample } from '../../examples/wechat/scroll.mjs';
 import { capture } from '../wechat/arms/verify.mjs';
+import { pixels, measure } from './replay-evidence.mjs';
 import { sample } from '../../examples/offline/samples.mjs';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Only run on an isolated Actions runner');
@@ -203,7 +204,7 @@ async function verifyWechat(page) {
 const { default: playwright } = await import('playwright');
 const origin = 'https://example.invalid';
 const pageHTML = '<!doctype html><button>Refresh</button><main></main>';
-const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history','wechat-scenes','wechat-subpaths','business','wechat-layout','remount'];
+const scenarios = ['logging-first','replay-first','offline-viewer','wechat-replay','wechat-history','wechat-scenes','wechat-subpaths','business','wechat-layout','remount','wechat-pixels','large-replay'];
 
 async function layout(page, engine) {
   await page.goto(origin+'/');
@@ -413,6 +414,8 @@ for (const engine of engines) {
         else if (test === 'wechat-layout') await layout(page,engine);
         else if (test === 'business') await business(page,engine);
         else if (test === 'remount') await checkRemount(page,engine);
+        else if (test === 'wechat-pixels') await pixels(page,origin,nativeVisits,engine,dir);
+        else if (test === 'large-replay') await measure(page,origin,engine,dir);
         else files = await host(page,test);
         assert.deepEqual(errors,[]);
         passed.push(test);
