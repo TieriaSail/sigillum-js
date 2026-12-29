@@ -142,9 +142,12 @@ function App() {
 <details>
 <summary><b>Vue 3 Example</b></summary>
 
+Vue 3 accepts this plugin directly in a strict TypeScript project. Install it once per app after consent. For local structure-only capture, use a separate direct SessionRecorder instance with webAccess instead of the shared plugin.
+
 ```ts
 // main.ts
 import { createApp } from 'vue';
+import App from './App.vue';
 import { createSigillumPlugin } from 'sigillum-js/vue';
 
 const app = createApp(App);

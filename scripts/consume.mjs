@@ -88,7 +88,24 @@ try {
   const imports = Object.entries(entries).map(([name, symbol]) =>
     "import { " + symbol + " } from 'sigillum-js" + name.slice(1) + "';\nvoid " + symbol + ';',
   ).join('\n');
-  for (const ext of ['mts', 'cts']) writeFileSync(join(dir, 'check.' + ext), imports);
+  // Vue's AppConfig is a named interface without an arbitrary string index.
+  // Exercise the packed plugin contract without making Vue a runtime dependency.
+  const vueHost = `
+    interface AppConfig { performance: boolean }
+    interface App {
+      config: AppConfig;
+      provide(key: symbol | string, value: unknown): App;
+      unmount(): void;
+      use(plugin: { install(app: App): void }): App;
+    }
+    declare const app: App;
+    const plugin = createSigillumPlugin({ autoStart: false });
+    app.use(plugin);
+    plugin.install(app);
+    // @ts-expect-error unmount is required for recorder teardown
+    plugin.install({ config: app.config, provide: app.provide });
+  `;
+  for (const ext of ['mts', 'cts']) writeFileSync(join(dir, 'check.' + ext), imports + vueHost);
   execFileSync(process.execPath, [resolve('node_modules/typescript/bin/tsc'),
     '--noEmit', '--strict', '--module', 'NodeNext', '--target', 'ES2020', 'check.mts', 'check.cts',
   ], { cwd: dir, stdio: 'inherit' });

@@ -40,7 +40,7 @@ import type { SessionRecorderOptions, RecordingStatus } from './types';
 interface VueApp {
   provide: (key: string | symbol, value: unknown) => VueApp;
   unmount: () => void;
-  config: Record<string, unknown>;
+  config: object;
 }
 
 /** Vue 3 inject 函数签名 */

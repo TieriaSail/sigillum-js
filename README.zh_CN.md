@@ -141,9 +141,12 @@ function App() {
 <details>
 <summary><b>Vue 3 示例</b></summary>
 
+Vue 3 项目可在 TypeScript 严格模式下直接安装插件。获得授权后，每个应用安装一次。仅需本地结构录制时，请单独创建 SessionRecorder 实例并传入 webAccess，共享插件不提供此选项。
+
 ```ts
 // main.ts
 import { createApp } from 'vue';
+import App from './App.vue';
 import { createSigillumPlugin } from 'sigillum-js/vue';
 
 const app = createApp(App);
